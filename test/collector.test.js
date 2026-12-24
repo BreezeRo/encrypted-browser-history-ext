@@ -7,14 +7,19 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 function collector({
-  fail = false, stored = {}, storageFails = false, response, nativeError, statusResponse, statusError
+  fail = false, stored = {}, storageFails = false, response, nativeError, statusResponse, statusError,
+  deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError
 } = {}) {
   let handler;
+  let historyHandler;
   let managementHandler;
   let clickHandler;
   let opened = false;
   const messages = [];
   const statusMessages = [];
+  const visitCallbacks = [];
+  const statusCallbacks = [];
+  const timers = [];
   const badges = [];
   const chrome = {
     storage: {
@@ -26,7 +31,10 @@ function collector({
         }
       }
     },
-    webNavigation: { onCommitted: { addListener(fn) { handler = fn; } } },
+    webNavigation: {
+      onCommitted: { addListener(fn) { handler = fn; } },
+      onHistoryStateUpdated: { addListener(fn) { historyHandler = fn; } }
+    },
     runtime: {
       id: "test-extension",
       getURL(file) { return `chrome-extension://test-extension/${file}`; },
@@ -35,6 +43,10 @@ function collector({
       sendNativeMessage(host, message, callback) {
         if (message.type === "archive-status") {
           statusMessages.push(message);
+          if (deferStatus) {
+            statusCallbacks.push(callback);
+            return;
+          }
           if (statusError) chrome.runtime.lastError = { message: statusError };
           callback(statusResponse !== undefined ? statusResponse : {
             ok: true, archivePath: "C:\\Archives\\archive.jsonl", archiveExists: true, archiveId: "1:2:3"
@@ -42,7 +54,20 @@ function collector({
           delete chrome.runtime.lastError;
           return;
         }
+        if (message.type === "health-check") {
+          if (healthError) chrome.runtime.lastError = { message: healthError };
+          callback(healthResponse !== undefined ? healthResponse : {
+            ok: true, protocolVersion: 1,
+            checks: ["crypto", "publicKeys", "archive", "lock"].map((id) => ({ id, ok: true }))
+          });
+          delete chrome.runtime.lastError;
+          return;
+        }
         messages.push({ host, message });
+        if (deferVisits) {
+          visitCallbacks.push(callback);
+          return;
+        }
         if (nativeError) chrome.runtime.lastError = { message: nativeError };
         callback(response !== undefined ? response :
           fail ? { ok: false, error: "Write failed for https://secret.test/?password=secret" } :
@@ -58,14 +83,33 @@ function collector({
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension", "collector.js"), "utf8"), {
     chrome,
-    console: { error() {} },
-    Date
+    console: { error() {}, warn() {} },
+    Date,
+    setTimeout: fakeTimers ? (callback, ms) => {
+      const timer = { callback, ms, active: true };
+      timers.push(timer);
+      return timer;
+    } : setTimeout,
+    clearTimeout: fakeTimers ? (timer) => { timer.active = false; } : clearTimeout
   });
   const request = (message) => new Promise((resolve) => managementHandler(message, {
     id: chrome.runtime.id,
     url: chrome.runtime.getURL("management.html")
   }, resolve));
-  return { handler, messages, statusMessages, badges, stored, request, click: () => clickHandler(), isOpened: () => opened };
+  return {
+    handler, historyHandler, messages, statusMessages, badges, stored, request, timers,
+    replyVisit: (index, value) => visitCallbacks[index](value),
+    replyStatus: (index, value) => statusCallbacks[index](value),
+    expireTimers: () => {
+      for (const timer of timers) {
+        if (timer.active) {
+          timer.active = false;
+          timer.callback();
+        }
+      }
+    },
+    click: () => clickHandler(), isOpened: () => opened
+  };
 }
 
 test("sends top-level navigation events without requiring a live tab lookup", async () => {
@@ -305,4 +349,107 @@ test("new and legacy-unset timestamp settings default on, but an explicitly save
   }
   const explicit = collector({ stored: { management: { captureEnabled: true, encryptTimestamps: false, logs: [] } } });
   assert.equal((await explicit.request({ type: "get-state" })).encryptTimestamps, false);
+});
+
+test("captures top-level History API navigation without including subframes", async () => {
+  const singlePage = collector();
+  const event = { frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/route" };
+  singlePage.historyHandler({ ...event, frameId: 1 });
+  singlePage.historyHandler(event);
+  await new Promise(setImmediate);
+  assert.equal(singlePage.messages.length, 1);
+  assert.equal(singlePage.messages[0].message.visit.transitionType, "history_state");
+  assert.equal(singlePage.messages[0].message.visit.url, event.url);
+});
+
+test("native request timeout releases management updates, preserves the counter, and ignores late replies", async () => {
+  const stored = { management: { captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3", logs: [] } };
+  const stalled = collector({ stored, deferStatus: true, fakeTimers: true });
+  const pending = stalled.request({ type: "get-state" });
+  await new Promise(setImmediate);
+  assert.equal(stalled.timers[0].ms, 10000);
+  stalled.expireTimers();
+  const result = await pending;
+  assert.equal(result.archiveCheck.ok, false);
+  assert.match(result.archiveCheck.error, /timed out/);
+  stalled.replyStatus(0, { ok: true, archiveExists: false, archiveId: null, archivePath: "C:\\Archives\\archive.jsonl" });
+  const paused = await stalled.request({ type: "set-enabled", enabled: false });
+  assert.equal(paused.storedPageCount, 7);
+  assert.equal(paused.captureEnabled, false);
+});
+
+test("visit timeouts log uncertainty, do not retry, and do not count a late acknowledgment", async () => {
+  const stalled = collector({ deferVisits: true, fakeTimers: true });
+  stalled.handler({ frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/", transitionType: "link" });
+  await new Promise(setImmediate);
+  stalled.expireTimers();
+  await new Promise(setImmediate);
+  stalled.replyVisit(0, { ok: true, archiveId: "1:2:3", archiveCreated: true });
+  const response = await stalled.request({ type: "get-state" });
+  assert.equal(response.storedPageCount, 0);
+  assert.ok(response.logs.some((entry) => entry.code === "nativeTimeout"));
+  assert.equal(stalled.messages.length, 1);
+});
+
+test("late acknowledgments for replaced or missing files cannot revert current archive identity or count", async () => {
+  const changed = collector({
+    stored: { management: { captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3", logs: [] } },
+    deferVisits: true,
+    statusResponse: { ok: true, archiveExists: true, archiveId: "1:4:5", archivePath: "C:\\Archives\\archive.jsonl" }
+  });
+  const event = { frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/", transitionType: "link" };
+  changed.handler(event);
+  changed.handler(event);
+  await new Promise(setImmediate);
+  await changed.request({ type: "get-state" });
+  changed.replyVisit(1, { ok: true, archiveId: "1:4:5", archiveCreated: true });
+  await new Promise(setImmediate);
+  changed.replyVisit(0, { ok: true, archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(changed.stored.management.archiveId, "1:4:5");
+  assert.equal(changed.stored.management.storedPageCount, 1);
+  assert.ok(changed.stored.management.logs.some((entry) => entry.code === "staleAcknowledgment"));
+  const deleted = collector({
+    stored: { management: { captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3", logs: [] } },
+    deferVisits: true,
+    statusResponse: { ok: true, archiveExists: false, archiveId: null, archivePath: "C:\\Archives\\archive.jsonl" }
+  });
+  deleted.handler(event);
+  await new Promise(setImmediate);
+  await deleted.request({ type: "get-state" });
+  deleted.replyVisit(0, { ok: true, archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(deleted.stored.management.archiveId, null);
+  assert.equal(deleted.stored.management.storedPageCount, 0);
+  assert.ok(deleted.stored.management.logs.some((entry) => entry.code === "staleAcknowledgment"));
+});
+
+test("structured native failures are actionable while raw host messages never enter storage", async () => {
+  const failed = collector({ response: {
+    ok: false, errorCode: "archiveDiskFull", error: "ENOSPC writing https://secret.test/"
+  } });
+  failed.handler({ frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/", transitionType: "link" });
+  await new Promise(setImmediate);
+  const state = await failed.request({ type: "get-state" });
+  assert.equal(state.logs[0].code, "archiveDiskFull");
+  assert.ok(!JSON.stringify(failed.stored).includes("secret.test"));
+});
+
+test("health checks report safe per-check results and installation errors without disabling settings", async () => {
+  const healthy = collector();
+  assert.equal((await healthy.request({ type: "health-check" })).healthCheck.ok, true);
+  const invalidKeys = collector({ healthResponse: {
+    ok: true, protocolVersion: 1,
+    checks: ["crypto", "publicKeys", "archive", "lock"].map((id) =>
+      id === "publicKeys" ? { id, ok: false, errorCode: "publicKeysInvalid" } : { id, ok: true })
+  } });
+  const failed = await invalidKeys.request({ type: "health-check" });
+  assert.equal(failed.ok, true);
+  assert.equal(failed.healthCheck.ok, false);
+  assert.ok(failed.logs.some((entry) => entry.code === "publicKeysInvalid"));
+  const missing = collector({ healthError: "Specified native messaging host not found." });
+  const result = await missing.request({ type: "health-check" });
+  assert.equal(result.healthCheck.ok, false);
+  assert.match(result.healthCheck.checks[0].message, /not registered/);
+  assert.equal((await missing.request({ type: "set-enabled", enabled: false })).captureEnabled, false);
 });

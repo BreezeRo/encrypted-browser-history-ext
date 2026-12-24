@@ -3,7 +3,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const { seal, MAX_RECORD } = require("./crypto");
+const { seal, parsePublic, MAX_RECORD } = require("./crypto");
+const { ArchiverError, classifyError } = require("./errors");
 
 function paths(directory) {
   return {
@@ -27,8 +28,24 @@ function archiveStatus(directory) {
     if (error.code !== "ENOENT") throw error;
     return { archivePath, archiveExists: false, archiveId: null };
   }
-  if (!stat.isFile()) throw new Error("Archive path is not a regular file");
+  if (!stat.isFile()) throw new ArchiverError("archivePathInvalid");
   return { archivePath, archiveExists: true, archiveId: archiveId(stat) };
+}
+
+function readPublicKeys(directory) {
+  let contents;
+  try {
+    contents = fs.readFileSync(paths(directory).publicKeys, "utf8");
+  } catch (error) {
+    throw classifyError(error, error.code === "ENOENT" ? "publicKeysMissing" : "archiveFailed");
+  }
+  try {
+    const publicKeys = JSON.parse(contents);
+    parsePublic(publicKeys);
+    return publicKeys;
+  } catch (error) {
+    throw new ArchiverError("publicKeysInvalid", error);
+  }
 }
 
 function validateVisit(message) {
@@ -38,12 +55,12 @@ function validateVisit(message) {
       typeof visit.timestamp !== "string" || !Number.isFinite(Date.parse(visit.timestamp)) ||
       typeof visit.transitionType !== "string" || visit.transitionType.length > 100 ||
       Buffer.byteLength(visit.url, "utf8") > 256 * 1024) {
-    throw new Error("Invalid visit");
+    throw new ArchiverError("visitInvalid");
   }
   try {
     new URL(visit.url);
   } catch {
-    throw new Error("Invalid visit URL");
+    throw new ArchiverError("visitInvalid");
   }
   return { timestamp: visit.timestamp, url: visit.url, transitionType: visit.transitionType };
 }
@@ -51,7 +68,7 @@ function validateVisit(message) {
 async function appendVisit(directory, message) {
   const visit = validateVisit(message);
   const files = paths(directory);
-  const publicKeys = JSON.parse(fs.readFileSync(files.publicKeys, "utf8"));
+  const publicKeys = readPublicKeys(directory);
   const line = Buffer.from(JSON.stringify(seal(visit, publicKeys, message.type === "visit-private-timestamps")) + "\n", "utf8");
   if (line.length > MAX_RECORD) throw new Error("Archive record is too large");
 
@@ -65,7 +82,7 @@ async function appendVisit(directory, message) {
       await delay(25);
     }
   }
-  if (lock === undefined) throw new Error("Archive lock is busy; check for a stale lock");
+  if (lock === undefined) throw new ArchiverError("archiveLockBusy");
   try {
     let fd;
     let archiveCreated = false;
@@ -81,7 +98,7 @@ async function appendVisit(directory, message) {
       if (size > 0) {
         const lastByte = Buffer.alloc(1);
         if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
-          throw new Error("Archive has an incomplete last record");
+          throw new ArchiverError("archiveIncomplete");
         }
       }
       if (fs.writeSync(fd, line) !== line.length) throw new Error("Incomplete archive write");
@@ -96,4 +113,4 @@ async function appendVisit(directory, message) {
   }
 }
 
-module.exports = { appendVisit, archiveStatus, paths, validateVisit };
+module.exports = { appendVisit, archiveStatus, readPublicKeys, paths, validateVisit };

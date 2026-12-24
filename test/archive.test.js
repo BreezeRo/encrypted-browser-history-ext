@@ -139,7 +139,88 @@ test("native status reports absence without creating an archive and distinguishe
   fs.mkdirSync(paths(dir).archive);
   const invalid = await nativeMessage(root, { type: "archive-status" });
   assert.equal(invalid.ok, false);
+  assert.equal(invalid.errorCode, "archivePathInvalid");
   assert.match(invalid.error, /not a regular file/);
+});
+
+test("native health check verifies setup without creating or changing archive records", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  const missing = await nativeMessage(root, { type: "health-check" });
+  assert.equal(missing.checks.find((check) => check.id === "publicKeys").errorCode, "publicKeysMissing");
+  assert.equal(missing.checks.find((check) => check.id === "archive").errorCode, "archiveDirectoryMissing");
+  assert.equal(fs.existsSync(dir), false);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  const healthy = await nativeMessage(root, { type: "health-check" });
+  assert.ok(healthy.checks.every((check) => check.ok));
+  assert.equal(fs.existsSync(paths(dir).archive), false);
+  await appendVisit(dir, { type: "visit", visit });
+  const before = fs.readFileSync(paths(dir).archive);
+  await nativeMessage(root, { type: "health-check" });
+  assert.deepEqual(fs.readFileSync(paths(dir).archive), before);
+  fs.writeFileSync(paths(dir).lock, "");
+  const locked = await nativeMessage(root, { type: "health-check" });
+  assert.equal(locked.checks.find((check) => check.id === "lock").errorCode, "archiveLockBusy");
+  assert.equal(fs.existsSync(paths(dir).lock), true);
+});
+
+test("native failures return safe structured codes rather than raw host details", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  const missing = await nativeMessage(root, { type: "visit", visit });
+  assert.equal(missing.errorCode, "publicKeysMissing");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, "invalid-key https://secret.test/");
+  const invalid = await nativeMessage(root, { type: "visit", visit });
+  assert.equal(invalid.errorCode, "publicKeysInvalid");
+  assert.ok(!JSON.stringify(invalid).includes("secret.test"));
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).archive, "unfinished");
+  const incomplete = await nativeMessage(root, { type: "visit", visit });
+  assert.equal(incomplete.errorCode, "archiveIncomplete");
+});
+
+test("health checks report crypto and permission failures explicitly", (t) => {
+  t.mock.method(console, "error", () => {});
+  const crypto = require("node:crypto");
+  const { healthCheck } = require("../native/health");
+  const dir = tempDirectory(t);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  const original = crypto.generateKeyPairSync;
+  t.mock.method(crypto, "generateKeyPairSync", (type, ...args) => {
+    if (type === "ml-kem-768") throw new Error("Unsupported algorithm");
+    return original(type, ...args);
+  });
+  const originalAccess = fs.accessSync;
+  t.mock.method(fs, "accessSync", (target, ...args) => {
+    if (target === dir) throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+    return originalAccess(target, ...args);
+  });
+  const result = healthCheck(dir);
+  assert.equal(result.checks.find((check) => check.id === "crypto").errorCode, "cryptoUnavailable");
+  assert.equal(result.checks.find((check) => check.id === "archive").errorCode, "archivePermissionDenied");
+});
+
+test("failed archive opens release the lock and distinguish disk-full from permission errors", async (t) => {
+  const { classifyError } = require("../native/errors");
+  const dir = tempDirectory(t);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  for (const [code, expected] of [["ENOSPC", "archiveDiskFull"], ["EACCES", "archivePermissionDenied"]]) {
+    const original = fs.openSync;
+    const mock = t.mock.method(fs, "openSync", (target, ...args) => {
+      if (target === paths(dir).archive) throw Object.assign(new Error("Filesystem failure"), { code });
+      return original(target, ...args);
+    });
+    try {
+      await assert.rejects(appendVisit(dir, { type: "visit", visit }),
+        (error) => classifyError(error).code === expected);
+      assert.equal(fs.existsSync(paths(dir).archive), false);
+      assert.equal(fs.existsSync(paths(dir).lock), false);
+    } finally {
+      mock.mock.restore();
+    }
+  }
 });
 
 test("reader CLI prompts for a passphrase and reads mixed visible/encrypted timestamp records", { timeout: 15000 }, async (t) => {

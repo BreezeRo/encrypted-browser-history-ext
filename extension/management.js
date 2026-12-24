@@ -9,13 +9,23 @@ const logs = document.getElementById("logs");
 const empty = document.getElementById("empty-logs");
 const pageCount = document.getElementById("stored-page-count");
 const archivePath = document.getElementById("archive-path");
+const healthButton = document.getElementById("health-check");
+const healthStatus = document.getElementById("health-status");
+const healthChecks = document.getElementById("health-checks");
+const HEALTH_LABELS = {
+  nativeHost: "Native host connection and protocol",
+  crypto: "X25519, ML-KEM-768, and AES-256-GCM",
+  publicKeys: "Recipient public keys",
+  archive: "Archive directory and file access",
+  lock: "Archive lock availability"
+};
 let busy = false;
 let refreshPending = false;
 
 async function request(message) {
   if (busy) return;
   busy = true;
-  capture.disabled = encryptTimestamps.disabled = clear.disabled = refresh.disabled = true;
+  capture.disabled = encryptTimestamps.disabled = clear.disabled = refresh.disabled = healthButton.disabled = true;
   try {
     const response = await chrome.runtime.sendMessage(message);
     if (!response?.ok) throw new Error(response?.error || "Management service did not respond.");
@@ -29,6 +39,15 @@ async function request(message) {
     archivePath.textContent = response.archivePath || "Not reported yet. Refresh to check the native host.";
     capture.checked = response.captureEnabled;
     encryptTimestamps.checked = response.encryptTimestamps;
+    if (response.healthCheck) {
+      healthStatus.textContent = response.healthCheck.ok ? "All setup checks passed." : "One or more setup checks failed.";
+      healthChecks.replaceChildren();
+      for (const check of response.healthCheck.checks) {
+        const item = document.createElement("li");
+        item.textContent = `${check.ok ? "PASS" : "FAIL"}: ${HEALTH_LABELS[check.id]}${check.message ? ` - ${check.message}` : ""}`;
+        healthChecks.append(item);
+      }
+    }
     logs.replaceChildren();
     for (const entry of [...response.logs].reverse()) {
       const item = document.createElement("li");
@@ -51,12 +70,17 @@ async function request(message) {
     }
     capture.disabled = false;
     encryptTimestamps.disabled = false;
+    healthButton.disabled = false;
     clear.disabled = response.logs.length === 0;
   } catch (error) {
     status.textContent = `Unable to access management: ${error.message}`;
     status.dataset.error = "true";
     pageCount.textContent = "Unavailable";
     archivePath.textContent = "Unavailable";
+    if (message.type === "health-check") {
+      healthStatus.textContent = "Health check could not be completed.";
+      healthChecks.replaceChildren();
+    }
     logs.replaceChildren();
     empty.hidden = true;
   } finally {
@@ -75,6 +99,7 @@ encryptTimestamps.addEventListener("change", () => request({
 }));
 clear.addEventListener("click", () => request({ type: "clear-logs" }));
 refresh.addEventListener("click", () => request({ type: "get-state" }));
+healthButton.addEventListener("click", () => request({ type: "health-check" }));
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes.management) return;
   if (busy) refreshPending = true;

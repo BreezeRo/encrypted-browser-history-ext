@@ -9,6 +9,8 @@ const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { generateKeys, unlockPrivate, open, MAX_RECORD } = require("./crypto");
 const { appendVisit, archiveStatus, paths } = require("./archive");
+const { healthCheck } = require("./health");
+const { classifyError } = require("./errors");
 
 const HOST = "com.edge_history_pq_archiver";
 
@@ -130,13 +132,16 @@ function nativeHost(dir) {
       }
       if (message?.type === "archive-status") {
         sendResponse({ ok: true, ...archiveStatus(dir) });
+      } else if (message?.type === "health-check") {
+        sendResponse({ ok: true, ...healthCheck(dir) });
       } else {
         const result = await appendVisit(dir, message);
         sendResponse({ ok: true, archivePath: paths(dir).archive, ...result });
       }
     } catch (error) {
-      console.error("Native host:", error.message);
-      sendResponse({ ok: false, error: error.message });
+      console.error("Native host:", error);
+      const classified = classifyError(error);
+      sendResponse({ ok: false, error: classified.message, errorCode: classified.code });
     } finally {
       input.fill(0);
     }
@@ -189,9 +194,14 @@ async function main() {
   const command = process.argv[2];
   if (command === "init" && process.argv.length === 3) await initialize(dir);
   else if (command === "install" && process.argv.length === 4) install(dir, process.argv[3]);
+  else if (command === "doctor" && process.argv.length === 3) {
+    const result = healthCheck(dir);
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    if (result.checks.some((check) => !check.ok)) process.exitCode = 1;
+  }
   else if (command === "native") nativeHost(dir);
   else if (command === "read" && process.argv.length === 3) await readArchive(dir);
-  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read>");
+  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|doctor>");
 }
 
 if (require.main === module) {

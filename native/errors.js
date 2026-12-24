@@ -1,0 +1,31 @@
+"use strict";
+
+const MESSAGES = {
+  visitInvalid: "The native host rejected an invalid visit.",
+  publicKeysMissing: "Public keys are missing. Run key initialization outside Edge.",
+  publicKeysInvalid: "Public keys are invalid. Restore the correct public key file.",
+  cryptoUnavailable: "Required X25519, ML-KEM-768, or AES-256-GCM support is unavailable.",
+  archivePermissionDenied: "Archive or key-file access was denied. Check Windows file permissions.",
+  archiveDiskFull: "The archive could not be written because the disk or quota is full.",
+  archiveLockBusy: "The archive lock is busy. Close Edge and check for a stale lock before removing it.",
+  archiveIncomplete: "The archive has an incomplete last record. Preserve it and repair or restore it outside Edge.",
+  archivePathInvalid: "The archive path is not a regular file.",
+  archiveDirectoryMissing: "The archive directory is missing. Complete native host setup.",
+  archiveFailed: "The native host could not complete the archive operation."
+};
+
+class ArchiverError extends Error {
+  constructor(code, cause) {
+    super(MESSAGES[code], cause ? { cause } : undefined);
+    this.code = code;
+  }
+}
+
+function classifyError(error, fallback = "archiveFailed") {
+  if (error instanceof ArchiverError) return error;
+  const code = ["EACCES", "EPERM"].includes(error.code) ? "archivePermissionDenied" :
+    ["ENOSPC", "EDQUOT"].includes(error.code) ? "archiveDiskFull" : fallback;
+  return new ArchiverError(code, error);
+}
+
+module.exports = { ArchiverError, classifyError };

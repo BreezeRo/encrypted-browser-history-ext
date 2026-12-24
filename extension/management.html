@@ -33,6 +33,16 @@
       <p>Visit timestamps are always encrypted. Enable this to also move new records' archive timestamps into the encrypted payload. Existing records are not changed.</p>
       <p>Diagnostic times, filesystem timestamps, record order, and live activity can still reveal timing. This option requires the updated native host and reader; unsupported hosts reject these visits instead of writing visible timestamps.</p>
     </section>
+    <section aria-labelledby="health-heading">
+      <div class="section-heading">
+        <h2 id="health-heading">Setup health check</h2>
+        <button id="health-check" type="button" disabled>Run health check</button>
+      </div>
+      <p>Checks native host connectivity, compiled crypto support, public keys, archive access, and the lock file. No test visit is written, no private key is unlocked, and stale locks are not removed.</p>
+      <p id="health-status" role="status">Not checked yet.</p>
+      <ul id="health-checks"></ul>
+      <p>This is a point-in-time check, not proof of future capture or sufficient disk space.</p>
+    </section>
     <section aria-labelledby="warnings-heading">
       <h2 id="warnings-heading">Warnings</h2>
       <ul>
