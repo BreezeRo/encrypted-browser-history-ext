@@ -8,15 +8,16 @@ const vm = require("node:vm");
 
 function collector({
   fail = false, stored = {}, storageFails = false, response, nativeError, statusResponse, statusError,
-  deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError
+  deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError,
+  bookmarkStatusResponse, bookmarkStatusError, deferBookmarkStatus = false,
+  tab = { id: 1, url: "https://example.test/", title: "Example page", incognito: false }, tabError
 } = {}) {
   let handler;
   let historyHandler;
   let managementHandler;
-  let clickHandler;
-  let opened = false;
   const messages = [];
   const statusMessages = [];
+  const bookmarkStatusCallbacks = [];
   const visitCallbacks = [];
   const statusCallbacks = [];
   const timers = [];
@@ -35,12 +36,30 @@ function collector({
       onCommitted: { addListener(fn) { handler = fn; } },
       onHistoryStateUpdated: { addListener(fn) { historyHandler = fn; } }
     },
+    tabs: {
+      get(_id, callback) {
+        if (tabError) chrome.runtime.lastError = { message: tabError };
+        callback(tabError ? undefined : tab);
+        delete chrome.runtime.lastError;
+      }
+    },
     runtime: {
       id: "test-extension",
       getURL(file) { return `chrome-extension://test-extension/${file}`; },
-      async openOptionsPage() { opened = true; },
       onMessage: { addListener(fn) { managementHandler = fn; } },
       sendNativeMessage(host, message, callback) {
+        if (message.type === "bookmark-status") {
+          if (deferBookmarkStatus) {
+            bookmarkStatusCallbacks.push(callback);
+            return;
+          }
+          if (bookmarkStatusError) chrome.runtime.lastError = { message: bookmarkStatusError };
+          callback(bookmarkStatusResponse !== undefined ? bookmarkStatusResponse : {
+            ok: true, archivePath: "C:\\Archives\\bookmarks.jsonl", archiveExists: true, archiveId: "1:6:7"
+          });
+          delete chrome.runtime.lastError;
+          return;
+        }
         if (message.type === "archive-status") {
           statusMessages.push(message);
           if (deferStatus) {
@@ -71,12 +90,13 @@ function collector({
         if (nativeError) chrome.runtime.lastError = { message: nativeError };
         callback(response !== undefined ? response :
           fail ? { ok: false, error: "Write failed for https://secret.test/?password=secret" } :
-            { ok: true, archivePath: "C:\\Archives\\archive.jsonl", archiveId: "1:2:3", archiveCreated: false });
+            message.type.startsWith("bookmark") ?
+              { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:6:7", archiveCreated: false } :
+              { ok: true, archivePath: "C:\\Archives\\archive.jsonl", archiveId: "1:2:3", archiveCreated: false });
         delete chrome.runtime.lastError;
       }
     },
     action: {
-      onClicked: { addListener(fn) { clickHandler = fn; } },
       setBadgeText(value) { badges.push(value.text); },
       setTitle() {}
     }
@@ -92,14 +112,15 @@ function collector({
     } : setTimeout,
     clearTimeout: fakeTimers ? (timer) => { timer.active = false; } : clearTimeout
   });
-  const request = (message) => new Promise((resolve) => managementHandler(message, {
+  const request = (message, page = "management.html") => new Promise((resolve) => managementHandler(message, {
     id: chrome.runtime.id,
-    url: chrome.runtime.getURL("management.html")
+    url: chrome.runtime.getURL(page)
   }, resolve));
   return {
     handler, historyHandler, messages, statusMessages, badges, stored, request, timers,
     replyVisit: (index, value) => visitCallbacks[index](value),
     replyStatus: (index, value) => statusCallbacks[index](value),
+    replyBookmarkStatus: (index, value) => bookmarkStatusCallbacks[index](value),
     expireTimers: () => {
       for (const timer of timers) {
         if (timer.active) {
@@ -108,7 +129,7 @@ function collector({
         }
       }
     },
-    click: () => clickHandler(), isOpened: () => opened
+    popupRequest: (message) => request(message, "popup.html")
   };
 }
 
@@ -127,7 +148,7 @@ test("sends top-level navigation events without requiring a live tab lookup", as
   assert.equal(normal.messages[0].message.visit.transitionType, "link");
 });
 
-test("persists safe failure diagnostics and opens management from the toolbar", async () => {
+test("persists safe failure diagnostics across service worker restarts", async () => {
   const failed = collector({ fail: true });
   failed.handler({ frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/", transitionType: "link" });
   await new Promise(setImmediate);
@@ -138,8 +159,6 @@ test("persists safe failure diagnostics and opens management from the toolbar", 
   assert.ok(!persisted.includes("secret"));
   assert.ok(!persisted.includes("example.test"));
   assert.ok(!persisted.includes("url"));
-  failed.click();
-  assert.equal(failed.isOpened(), true);
   const restarted = collector({ stored: failed.stored });
   const restored = await restarted.request({ type: "get-state" });
   assert.equal(restored.logs[0].code, "archiveFailed");
@@ -235,9 +254,11 @@ test("does not count failed, missing, malformed, or disconnected host confirmati
 });
 
 test("rejects corrupt counters and surfaces counter persistence failures", async () => {
-  for (const storedPageCount of [-1, 1.5, "2", null]) {
-    const corrupted = collector({ stored: { management: { captureEnabled: true, storedPageCount, logs: [] } } });
-    assert.equal((await corrupted.request({ type: "get-state" })).ok, false);
+  for (const field of ["storedPageCount", "storedBookmarkCount"]) {
+    for (const count of [-1, 1.5, "2", null]) {
+      const corrupted = collector({ stored: { management: { captureEnabled: true, [field]: count, logs: [] } } });
+      assert.equal((await corrupted.request({ type: "get-state" })).ok, false);
+    }
   }
   const failed = collector({ storageFails: true });
   failed.handler({ frameId: 0, tabId: 1, timeStamp: 0, url: "https://example.test/", transitionType: "link" });
@@ -452,4 +473,215 @@ test("health checks report safe per-check results and installation errors withou
   assert.equal(result.healthCheck.ok, false);
   assert.match(result.healthCheck.checks[0].message, /not registered/);
   assert.equal((await missing.request({ type: "set-enabled", enabled: false })).captureEnabled, false);
+});
+
+test("popup saves encrypted bookmarks while paused without modifying the history counter or persisting plaintext", async () => {
+  const stored = { management: {
+    captureEnabled: false, encryptTimestamps: true, storedPageCount: 7, archiveId: "1:2:3", logs: []
+  } };
+  const instance = collector({ stored });
+  const settings = await instance.popupRequest({ type: "get-popup-state" });
+  assert.equal(settings.captureEnabled, false);
+  assert.equal(settings.storedBookmarkCount, 0);
+  const response = await instance.popupRequest({
+    type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "My private favorite"
+  });
+  assert.equal(response.ok, true);
+  assert.equal(response.bookmarksPath, "C:\\Archives\\bookmarks.jsonl");
+  assert.equal(response.storedBookmarkCount, 1);
+  assert.equal(stored.management.storedBookmarkCount, 1);
+  assert.equal(stored.management.bookmarksId, "1:6:7");
+  assert.equal(instance.messages[0].message.type, "bookmark-private-timestamps");
+  assert.equal(instance.messages[0].message.bookmark.title, "My private favorite");
+  assert.equal(stored.management.storedPageCount, 7);
+  assert.equal(stored.management.archiveId, "1:2:3");
+  assert.ok(!JSON.stringify(stored).includes("private favorite"));
+  assert.ok(!JSON.stringify(stored).includes("example.test"));
+});
+
+test("bookmark requests reject unavailable, InPrivate, unsupported, changed, and oversized pages without a native write", async () => {
+  const request = { type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Title" };
+  for (const [options, message] of [
+    [{ tabError: "No tab with id: 1" }, request],
+    [{ tab: { incognito: true, url: request.url } }, request],
+    [{ tab: { incognito: false, url: "edge://settings/" } }, request],
+    [{ tab: { incognito: false, url: "https://example.test/changed" } }, request],
+    [{}, { ...request, title: "x".repeat(1025) }]
+  ]) {
+    const instance = collector(options);
+    assert.equal((await instance.popupRequest(message)).ok, false);
+    assert.equal(instance.messages.length, 0);
+  }
+  const instance = collector();
+  assert.equal((await instance.request(request)).ok, false);
+  assert.equal(instance.messages.length, 0);
+});
+
+test("bookmark timeouts report uncertain completion and never retry or increment history counts", async () => {
+  const instance = collector({ deferVisits: true, fakeTimers: true });
+  const pending = instance.popupRequest({
+    type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Private title"
+  });
+  await new Promise(setImmediate);
+  instance.expireTimers();
+  const response = await pending;
+  assert.equal(response.ok, false);
+  assert.equal(response.uncertain, true);
+  instance.replyVisit(0, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl" });
+  await new Promise(setImmediate);
+  assert.equal(instance.messages.length, 1);
+  assert.equal(instance.stored.management.storedPageCount, 0);
+  assert.equal(instance.stored.management.storedBookmarkCount, 0);
+  assert.ok(instance.stored.management.logs.some((entry) => entry.code === "nativeTimeout"));
+  assert.ok(!JSON.stringify(instance.stored).includes("Private title"));
+});
+
+test("bookmark counts survive concurrent saves, restarts, settings changes, and clearing logs", async () => {
+  const instance = collector({ deferVisits: true });
+  const message = { type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Favorite" };
+  const pending = [instance.popupRequest(message), instance.popupRequest(message)];
+  await new Promise(setImmediate);
+  const confirmation = { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:6:7", archiveCreated: false };
+  instance.replyVisit(1, confirmation);
+  instance.replyVisit(0, confirmation);
+  assert.ok((await Promise.all(pending)).every((response) => response.ok));
+  assert.equal(instance.stored.management.storedBookmarkCount, 2);
+  const restarted = collector({ stored: instance.stored });
+  assert.equal((await restarted.popupRequest({ type: "get-popup-state" })).storedBookmarkCount, 2);
+  await restarted.request({ type: "set-enabled", enabled: false });
+  await restarted.request({ type: "set-encrypt-timestamps", enabled: false });
+  const cleared = await restarted.request({ type: "clear-logs" });
+  assert.equal(cleared.storedBookmarkCount, 2);
+  assert.equal(cleared.storedPageCount, 0);
+  assert.equal(cleared.bookmarksPath, confirmation.bookmarksPath);
+});
+
+test("missing or replaced bookmark files reset only their own count in popup and management", async () => {
+  for (const archiveId of [null, "1:8:9"]) {
+    for (const popup of [false, true]) {
+      const stored = { management: {
+        captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3",
+        storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: []
+      } };
+      const instance = collector({ stored, bookmarkStatusResponse: {
+        ok: true, archivePath: "C:\\Archives\\bookmarks.jsonl", archiveExists: archiveId !== null, archiveId
+      } });
+      const request = popup ? () => instance.popupRequest({ type: "get-popup-state" }) :
+        () => instance.request({ type: "get-state" });
+      const response = await request();
+      assert.equal(response.storedBookmarkCount, 0);
+      assert.equal(response.bookmarksCheck.ok, true);
+      assert.equal(stored.management.storedPageCount, 7);
+      assert.equal(stored.management.bookmarksId, archiveId);
+      assert.equal(stored.management.logs[0].code, archiveId === null ? "bookmarksMissing" : "bookmarksRecreated");
+      await request();
+      assert.equal(stored.management.logs.length, 1);
+    }
+  }
+});
+
+test("failed bookmark status checks preserve counts and expose errors without blocking settings", async () => {
+  for (const options of [
+    { bookmarkStatusError: "Specified native messaging host not found." },
+    { bookmarkStatusResponse: { ok: false, errorCode: "archivePermissionDenied", error: "secret" } },
+    { bookmarkStatusResponse: { ok: true, archiveExists: false } }
+  ]) {
+    const stored = { management: {
+      captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3",
+      storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: []
+    } };
+    const instance = collector({ stored, ...options });
+    const popup = await instance.popupRequest({ type: "get-popup-state" });
+    assert.equal(popup.ok, true);
+    assert.equal(popup.storedBookmarkCount, 5);
+    assert.equal(popup.bookmarksCheck.ok, false);
+    const management = await instance.request({ type: "get-state" });
+    assert.equal(management.storedPageCount, 7);
+    assert.equal(management.storedBookmarkCount, 5);
+    assert.equal(management.bookmarksCheck.ok, false);
+    assert.equal((await instance.request({ type: "set-enabled", enabled: false })).ok, true);
+    assert.ok(!JSON.stringify(stored).includes("secret"));
+  }
+});
+
+test("bookmark status timeouts preserve counts and ignore late missing-file replies", async () => {
+  const stored = { management: {
+    captureEnabled: true, storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: []
+  } };
+  const instance = collector({ stored, deferBookmarkStatus: true, fakeTimers: true });
+  const pending = instance.popupRequest({ type: "get-popup-state" });
+  await new Promise(setImmediate);
+  instance.expireTimers();
+  const response = await pending;
+  assert.equal(response.bookmarksCheck.ok, false);
+  assert.equal(response.storedBookmarkCount, 5);
+  instance.replyBookmarkStatus(0, {
+    ok: true, archivePath: "C:\\Archives\\bookmarks.jsonl", archiveExists: false, archiveId: null
+  });
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedBookmarkCount, 5);
+  assert.equal(stored.management.bookmarksId, "1:6:7");
+});
+
+test("recreated bookmark acknowledgments start at one and older acknowledgments cannot revert the counter", async () => {
+  const stored = { management: {
+    captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3",
+    storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: []
+  } };
+  const instance = collector({ stored, deferVisits: true, bookmarkStatusResponse: {
+    ok: true, archivePath: "C:\\Archives\\bookmarks.jsonl", archiveExists: true, archiveId: "1:8:9"
+  } });
+  const message = { type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Favorite" };
+  const older = instance.popupRequest(message);
+  const newer = instance.popupRequest(message);
+  await new Promise(setImmediate);
+  instance.replyVisit(1, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:8:9", archiveCreated: true });
+  assert.equal((await newer).storedBookmarkCount, 1);
+  instance.replyVisit(0, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:6:7", archiveCreated: false });
+  const rejected = await older;
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.uncertain, true);
+  assert.equal(stored.management.storedBookmarkCount, 1);
+  assert.equal(stored.management.bookmarksId, "1:8:9");
+  assert.equal(stored.management.storedPageCount, 7);
+  assert.equal(stored.management.logs.filter((entry) => entry.code === "staleAcknowledgment").length, 1);
+  const deleted = collector({ deferVisits: true, bookmarkStatusResponse: {
+    ok: true, archivePath: "C:\\Archives\\bookmarks.jsonl", archiveExists: false, archiveId: null
+  } });
+  const pending = deleted.popupRequest(message);
+  await new Promise(setImmediate);
+  deleted.replyVisit(0, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:6:7", archiveCreated: true });
+  const missing = await pending;
+  assert.equal(missing.ok, false);
+  assert.equal(missing.uncertain, true);
+  assert.equal(deleted.stored.management.storedBookmarkCount, 0);
+  assert.equal(deleted.stored.management.bookmarksId, null);
+});
+
+test("unconfirmed or unpersisted bookmark appends do not increment counts or encourage duplicate retries", async () => {
+  for (const response of [
+    { ok: false, errorCode: "archiveDiskFull" },
+    { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl" }
+  ]) {
+    const instance = collector({ response });
+    const result = await instance.popupRequest({
+      type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Favorite"
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.uncertain, response.ok);
+    await new Promise(setImmediate);
+    assert.equal(instance.stored.management.storedBookmarkCount, 0);
+  }
+  const stored = { management: {
+    captureEnabled: true, storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: []
+  } };
+  const instance = collector({ stored, storageFails: true });
+  const result = await instance.popupRequest({
+    type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Favorite"
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.uncertain, true);
+  assert.match(result.error, /bookmark was appended/);
+  assert.equal(stored.management.storedBookmarkCount, 5);
+  assert.equal(instance.messages.length, 1);
 });

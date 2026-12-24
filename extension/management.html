@@ -10,61 +10,69 @@
 <body>
   <main>
     <header>
-      <p class="eyebrow">Edge History PQ Archiver</p>
-      <h1>Management</h1>
-      <p>Capture controls and local diagnostics. Archive reading stays outside Edge.</p>
+      <div>
+        <p class="muted">History Archiver</p>
+        <h1>Management</h1>
+      </div>
+      <button id="refresh" type="button">Refresh</button>
     </header>
     <p id="status" role="status" aria-live="polite">Loading settings...</p>
     <section aria-labelledby="count-heading">
       <h2 id="count-heading">Stored pages</h2>
-      <p><output id="stored-page-count" aria-live="polite">Loading...</output> confirmed visits since local tracking began.</p>
-      <p>Counts successful native host confirmations, including repeat visits. Older archive records are not counted, and the archive is never scanned. Clearing extension data resets this counter, not the archive.</p>
-      <h3>Archive file path</h3>
-      <p id="archive-path">Not reported yet. Refresh to check the native host.</p>
-      <p>This is the latest path reported by the native host. The archive remains outside the Edge profile. Opening or refreshing management checks whether the file exists; confirmed absence resets the local count.</p>
+      <div class="counts">
+        <div><output id="stored-page-count" aria-labelledby="history-label" aria-live="polite">...</output><span id="history-label">History pages</span></div>
+        <div><output id="stored-bookmark-count" aria-labelledby="bookmark-label" aria-live="polite">...</output><span id="bookmark-label">Bookmarks</span></div>
+      </div>
+      <p class="muted">Confirmed saves only. Older records are not counted.</p>
+      <details>
+        <summary>Files &amp; count details</summary>
+        <dl>
+          <dt>History file</dt><dd id="archive-path">Not reported yet.</dd>
+          <dt>Bookmarks file</dt><dd id="bookmarks-path">Not reported yet.</dd>
+        </dl>
+        <p>Counts are tracked locally without scanning either file. Repeat saves count separately. Missing or replaced files reset their count; failed checks do not.</p>
+        <p>Clearing extension data resets both counters, not the archives. Interrupted confirmations can cause undercounting.</p>
+      </details>
     </section>
     <section aria-labelledby="settings-heading">
       <h2 id="settings-heading">Settings</h2>
-      <label class="toggle"><input id="capture-enabled" type="checkbox" disabled> Enable history capture</label>
-      <p>Visits are sealed immediately. Pausing does not delete the archive; missed visits cannot be recovered.</p>
-      <p>No passphrase, private key, or decryption settings are stored here.</p>
-      <label class="toggle"><input id="encrypt-timestamps" type="checkbox" disabled> Encrypt archive timestamps</label>
-      <p>Enabled by default. Previously saved choices are preserved.</p>
-      <p>Visit timestamps are always encrypted. Enable this to also move new records' archive timestamps into the encrypted payload. Existing records are not changed.</p>
-      <p>Diagnostic times, filesystem timestamps, record order, and live activity can still reveal timing. This option requires the updated native host and reader; unsupported hosts reject these visits instead of writing visible timestamps.</p>
-    </section>
-    <section aria-labelledby="health-heading">
-      <div class="section-heading">
-        <h2 id="health-heading">Setup health check</h2>
-        <button id="health-check" type="button" disabled>Run health check</button>
+      <div class="setting">
+        <label class="toggle"><input id="capture-enabled" type="checkbox" disabled> Capture history</label>
+        <p class="muted">Seal new visits immediately. Bookmarks still work when paused.</p>
       </div>
-      <p>Checks native host connectivity, compiled crypto support, public keys, archive access, and the lock file. No test visit is written, no private key is unlocked, and stale locks are not removed.</p>
-      <p id="health-status" role="status">Not checked yet.</p>
-      <ul id="health-checks"></ul>
-      <p>This is a point-in-time check, not proof of future capture or sufficient disk space.</p>
-    </section>
-    <section aria-labelledby="warnings-heading">
-      <h2 id="warnings-heading">Warnings</h2>
-      <ul>
-        <li>Keep Edge wipe-on-close enabled and sync disabled. This page cannot verify those browser settings.</li>
-        <li>Shutdown can interrupt capture. Failed visits are not queued or retried.</li>
-        <li>InPrivate tabs are excluded. Some browser pages cannot be observed.</li>
-        <li>Protection is at rest, not against live compromise. Back up the archive and keys securely.</li>
-      </ul>
+      <div class="setting">
+        <label class="toggle"><input id="encrypt-timestamps" type="checkbox" disabled> Encrypt archive timestamps</label>
+        <p class="muted">On by default. Titles, URLs, and visit times are always encrypted.</p>
+      </div>
+      <p class="privacy">Keep browser history wipe-on-close enabled and sync off.</p>
     </section>
     <section aria-labelledby="logs-heading">
       <div class="section-heading">
         <h2 id="logs-heading">Diagnostics</h2>
-        <div>
-          <button id="refresh" type="button">Refresh</button>
-          <button id="clear-logs" type="button" disabled>Clear logs</button>
-        </div>
+        <button id="clear-logs" type="button" disabled>Clear logs</button>
       </div>
-      <p>Up to 100 recent entries persist across browser sessions. Only diagnostic codes and their times are stored; no URLs, visit payloads, or raw host errors.</p>
-      <p>Clearing logs acknowledges the error badge; it does not repair failures or prove capture succeeded.</p>
       <p id="empty-logs" hidden>No diagnostic entries.</p>
       <ol id="logs"></ol>
+      <p class="muted">Last 100 entries. Clearing logs acknowledges issues; it does not repair them.</p>
     </section>
+    <details id="health-details">
+      <summary>Setup checks</summary>
+      <p><button id="health-check" type="button" disabled>Run health check</button></p>
+      <p id="health-status" role="status">Not checked yet.</p>
+      <ul id="health-checks"></ul>
+      <p>Checks the native host, crypto, public keys, archives, and locks without writing a record or unlocking keys. A pass does not guarantee future writes.</p>
+    </details>
+    <details>
+      <summary>Privacy &amp; reliability</summary>
+      <ul>
+        <li>This page cannot verify browser history or sync settings.</li>
+        <li>Shutdown can interrupt capture. Missed visits are not recovered or retried.</li>
+        <li>InPrivate and some browser-internal pages are excluded.</li>
+        <li>Timestamp encryption affects new records only. Logs, file metadata, record order, and live activity can still reveal timing.</li>
+        <li>Protection is at rest, not against live compromise. Back up archives and keys securely.</li>
+        <li>Reading and private keys stay outside Edge. Logs contain only diagnostic codes and their times.</li>
+      </ul>
+    </details>
   </main>
 </body>
 </html>

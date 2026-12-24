@@ -20,7 +20,7 @@ A Windows/Edge extension sends each top-level navigation to a local native host 
    ```
 
    This writes a launcher and host manifest in `%LOCALAPPDATA%\EdgeHistoryPQArchive` and registers the manifest under the current user's `HKCU\Software\Microsoft\Edge\NativeMessagingHosts` registry key. Run it again if the extension ID or project/Node path changes. The launcher paths cannot contain `%`, quotes, or newlines.
-5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon to open Management (also available through extension options). An `!` badge indicates a capture or management-storage failure; an `OFF` badge indicates paused capture.
+5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon to open the encrypted-bookmarks popup; select **Open Management** for settings and diagnostics (also available through extension options). An `!` badge indicates an archiver or management-storage failure; an `OFF` badge indicates paused history capture. The `activeTab` permission grants temporary access to the page you explicitly choose to bookmark.
 
 Keep Edge history wipe-on-close enabled and sync disabled. The extension records future top-level navigation commits and History API updates for single-page apps; it does not import existing history. History API events use the `history_state` transition type and can include repeat visits to the same URL. Subframes and fragment-only changes that do not produce a History API update are excluded. InPrivate access is disabled by the manifest, so Edge excludes InPrivate navigation events. Capture uses the navigation event directly, without requiring the tab to remain available for inspection. URLs (including query strings, fragments, and potentially sensitive parameters), visit times, and transition types are included. Browser restrictions can prevent observation of some pages.
 
@@ -40,13 +40,13 @@ When an acknowledgment reports a different file identity, the collector rechecks
 
 Clearing logs or pausing capture does not reset the count unless the archive is also confirmed missing. Clearing extension data resets it without deleting the archive. Interrupted confirmations or local storage failures can cause undercounting; this is not an authoritative archive total.
 
-The page also displays the archive path reported by the native host during status checks or successful appends.
+Management shows history and bookmark totals separately, with compact capture/timestamp controls and visible diagnostics. Expand **Files & count details** for both archive paths, **Setup checks** for troubleshooting, or **Privacy & reliability** for limitations. The browser-history wipe-on-close/sync-off reminder stays visible.
 
 **Encrypt archive timestamps** is on by default for new installations and previously unset settings; explicitly saved choices are preserved. Visit timestamps are always encrypted; this setting additionally replaces the new record's visible envelope `timestamp` with `null` and includes the actual sealing time as `archiveTimestamp` inside the encrypted payload. The updated reader accepts both forms and returns `archiveTimestamp` for timestamp-encrypted records. Existing records are not rewritten, and requests already sent keep their original setting. Diagnostics, filesystem metadata, record order, and live activity can still reveal timing.
 
 Reload the extension after updating. The installed launcher uses this project's native host directly, so no re-registration is needed when its path is unchanged. Timestamp-encrypted visits use the distinct `visit-private-timestamps` message type: older hosts reject it rather than silently writing visible timestamps. Use the updated reader for archives containing these records.
 
-Only the capture/timestamp settings, stored page count, last reported archive path/file identity, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
+Only the capture/timestamp settings, separate history/bookmark counts, last reported archive paths/file identities, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
 
 Diagnostics distinguish unregistered/forbidden native hosts, startup failures, missing or invalid public keys, missing crypto support, permission denial, full disks, busy locks, and incomplete archives. Unknown or older-host failures retain a generic description; raw native error text is never persisted by the extension.
 
@@ -56,9 +56,29 @@ Refresh updates the page; Clear logs removes diagnostic entries and acknowledges
 
 After updating, old tab-inspection errors remain in diagnostics until cleared. Reload the extension to activate the updated collector, clear those historical entries, and navigate to a new page to check capture.
 
-### Setup health check
+## Encrypted bookmarks
 
-Select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, archive access, and lock availability. It does not write a test visit, create the archive, unlock private keys, or remove a lock. It examines file metadata and, for an existing archive, only its last byte to check for an incomplete record; it does not decrypt or count records.
+Click the extension icon on a regular HTTP(S) page, optionally edit the title, and select **Save encrypted bookmark**. The compact popup shows the saved bookmark count, reports success only after a confirmed flushed append and local counter update, and provides **Manage** access. Expand **File & reader** for the bookmark archive path and CLI command. It refuses InPrivate/browser-internal pages and detects when the selected page changed after the popup opened. Titles are limited to 1024 characters in the popup and 4096 UTF-8 bytes by the native host.
+
+Bookmarks are saved to `%LOCALAPPDATA%\EdgeHistoryPQArchive\bookmarks.jsonl`, with their own `bookmarks.lock`, using the same recipient public keys and hybrid encryption as history. The encrypted payload contains `kind: "bookmark"`, title, URL, and creation time. The shared **Encrypt archive timestamps** setting controls whether the envelope's sealing time is also encrypted. Existing history records and the Stored pages counter are unchanged; manual bookmark saves remain available when automatic history capture is paused.
+
+This is a **save-only** popup: it does not list/decrypt saved bookmarks or create entries in Edge's native bookmark store. Page/title data exists transiently during the save but is not persisted in `chrome.storage.local`. No passwords or private keys enter Edge. Duplicate saves are separate append-only records; editing/deleting saved bookmarks and importing existing browser bookmarks are not implemented.
+
+The bookmark counter persists locally and increments only after confirmed appends. It starts at zero when introduced, excludes older records, and never scans the archive. Opening the popup or refreshing Management checks bookmark file metadata: confirmed absence or replacement resets only the bookmark count. Connection/permission errors preserve it and show a failed check. Delayed confirmations for older files do not revert the current count. Pausing, changing settings, and clearing logs preserve both counters.
+
+If an append is confirmed but its file/count cannot be verified or persisted, the popup reports that explicitly and disables another save in that session to avoid duplicate retries. A counter is not an authoritative record total; clearing extension data, missed acknowledgments, and same-file truncation have the same limitations as the history counter.
+
+Read saved bookmarks from an external terminal:
+
+```powershell
+node .\native\cli.js read-bookmarks
+```
+
+Enter the same key-file passphrase interactively. Decrypted bookmarks are printed as JSON Lines; output redirection creates a plaintext copy. Back up the bookmarks file alongside the history archive and both key files. Close Edge before reading either archive. A timeout means a bookmark may already have been written; the popup does not retry automatically or allow another save after an uncertain timeout in that popup session.
+
+## Setup health check
+
+Select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, both history/bookmark archives, and their locks. It does not write a test visit/bookmark, create an archive, unlock private keys, or remove a lock. It examines file metadata and, for an existing archive, only its last byte to check for an incomplete record; it does not decrypt or count records.
 
 The result is a point-in-time check, not a guarantee of disk capacity, future writes, correct browser privacy settings, or an entirely valid archive. A busy lock can belong to an active writer; do not remove it while hosts are running.
 

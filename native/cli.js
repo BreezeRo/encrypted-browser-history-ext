@@ -8,7 +8,7 @@ const { Writable } = require("node:stream");
 const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { generateKeys, unlockPrivate, open, MAX_RECORD } = require("./crypto");
-const { appendVisit, archiveStatus, paths } = require("./archive");
+const { appendVisit, appendBookmark, archiveStatus, paths } = require("./archive");
 const { healthCheck } = require("./health");
 const { classifyError } = require("./errors");
 
@@ -130,10 +130,13 @@ function nativeHost(dir) {
       } catch {
         throw new Error("Invalid native message");
       }
-      if (message?.type === "archive-status") {
-        sendResponse({ ok: true, ...archiveStatus(dir) });
+      if (message?.type === "archive-status" || message?.type === "bookmark-status") {
+        sendResponse({ ok: true, ...archiveStatus(dir, message.type === "bookmark-status" ? "bookmarks" : "history") });
       } else if (message?.type === "health-check") {
         sendResponse({ ok: true, ...healthCheck(dir) });
+      } else if (message?.type === "bookmark" || message?.type === "bookmark-private-timestamps") {
+        const result = await appendBookmark(dir, message);
+        sendResponse({ ok: true, bookmarksPath: paths(dir).bookmarks, ...result });
       } else {
         const result = await appendVisit(dir, message);
         sendResponse({ ok: true, archivePath: paths(dir).archive, ...result });
@@ -151,8 +154,9 @@ function nativeHost(dir) {
   });
 }
 
-async function readArchive(dir) {
+async function readArchive(dir, kind = "history") {
   const files = paths(dir);
+  const archivePath = kind === "bookmarks" ? files.bookmarks : files.archive;
   const publicKeys = JSON.parse(fs.readFileSync(files.publicKeys, "utf8"));
   const encrypted = JSON.parse(fs.readFileSync(files.privateKeys, "utf8"));
   const passphrase = await secretPrompt("Passphrase: ");
@@ -162,7 +166,7 @@ async function readArchive(dir) {
   } finally {
     passphrase.fill(0);
   }
-  const fd = fs.openSync(files.archive, "r");
+  const fd = fs.openSync(archivePath, "r");
   try {
     const size = fs.fstatSync(fd).size;
     if (size > 0) {
@@ -174,7 +178,7 @@ async function readArchive(dir) {
   } finally {
     fs.closeSync(fd);
   }
-  const lines = readline.createInterface({ input: fs.createReadStream(files.archive, { encoding: "utf8" }), crlfDelay: Infinity });
+  const lines = readline.createInterface({ input: fs.createReadStream(archivePath, { encoding: "utf8" }), crlfDelay: Infinity });
   let lineNumber = 0;
   for await (const line of lines) {
     lineNumber++;
@@ -182,6 +186,7 @@ async function readArchive(dir) {
     try {
       if (!line || Buffer.byteLength(line, "utf8") > MAX_RECORD) throw new Error("Invalid record size");
       visit = open(JSON.parse(line), keys);
+      if (kind === "bookmarks" && visit?.kind !== "bookmark") throw new Error("Invalid bookmark record");
     } catch {
       throw new Error(`Cannot authenticate or parse archive record ${lineNumber}`);
     }
@@ -201,7 +206,8 @@ async function main() {
   }
   else if (command === "native") nativeHost(dir);
   else if (command === "read" && process.argv.length === 3) await readArchive(dir);
-  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|doctor>");
+  else if (command === "read-bookmarks" && process.argv.length === 3) await readArchive(dir, "bookmarks");
+  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|read-bookmarks|doctor>");
 }
 
 if (require.main === module) {

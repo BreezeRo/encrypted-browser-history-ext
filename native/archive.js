@@ -11,7 +11,9 @@ function paths(directory) {
     publicKeys: path.join(directory, "public-keys.json"),
     privateKeys: path.join(directory, "private-keys.json"),
     archive: path.join(directory, "archive.jsonl"),
-    lock: path.join(directory, "archive.lock")
+    lock: path.join(directory, "archive.lock"),
+    bookmarks: path.join(directory, "bookmarks.jsonl"),
+    bookmarksLock: path.join(directory, "bookmarks.lock")
   };
 }
 
@@ -19,8 +21,8 @@ function archiveId(stat) {
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 }
 
-function archiveStatus(directory) {
-  const archivePath = paths(directory).archive;
+function archiveStatus(directory, kind = "history") {
+  const archivePath = kind === "bookmarks" ? paths(directory).bookmarks : paths(directory).archive;
   let stat;
   try {
     stat = fs.statSync(archivePath, { bigint: true });
@@ -68,14 +70,42 @@ function validateVisit(message) {
 async function appendVisit(directory, message) {
   const visit = validateVisit(message);
   const files = paths(directory);
+  return appendRecord(directory, visit, message.type === "visit-private-timestamps", files.archive, files.lock);
+}
+
+function validateBookmark(message) {
+  const bookmark = message?.bookmark;
+  if ((message?.type !== "bookmark" && message?.type !== "bookmark-private-timestamps") ||
+      !bookmark || typeof bookmark.timestamp !== "string" || !Number.isFinite(Date.parse(bookmark.timestamp)) ||
+      typeof bookmark.url !== "string" || Buffer.byteLength(bookmark.url, "utf8") > 256 * 1024 ||
+      typeof bookmark.title !== "string" || Buffer.byteLength(bookmark.title, "utf8") > 4096) {
+    throw new ArchiverError("bookmarkInvalid");
+  }
+  let url;
+  try {
+    url = new URL(bookmark.url);
+  } catch {
+    throw new ArchiverError("bookmarkInvalid");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new ArchiverError("bookmarkInvalid");
+  return { kind: "bookmark", timestamp: bookmark.timestamp, url: bookmark.url, title: bookmark.title };
+}
+
+async function appendBookmark(directory, message) {
+  const bookmark = validateBookmark(message);
+  const files = paths(directory);
+  return appendRecord(directory, bookmark, message.type === "bookmark-private-timestamps", files.bookmarks, files.bookmarksLock);
+}
+
+async function appendRecord(directory, payload, encryptTimestamps, archivePath, lockPath) {
   const publicKeys = readPublicKeys(directory);
-  const line = Buffer.from(JSON.stringify(seal(visit, publicKeys, message.type === "visit-private-timestamps")) + "\n", "utf8");
+  const line = Buffer.from(JSON.stringify(seal(payload, publicKeys, encryptTimestamps)) + "\n", "utf8");
   if (line.length > MAX_RECORD) throw new Error("Archive record is too large");
 
   let lock;
   for (let attempt = 0; attempt < 200; attempt++) {
     try {
-      lock = fs.openSync(files.lock, "wx", 0o600);
+      lock = fs.openSync(lockPath, "wx", 0o600);
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
@@ -87,11 +117,11 @@ async function appendVisit(directory, message) {
     let fd;
     let archiveCreated = false;
     try {
-      fd = fs.openSync(files.archive, "ax+", 0o600);
+      fd = fs.openSync(archivePath, "ax+", 0o600);
       archiveCreated = true;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      fd = fs.openSync(files.archive, "a+", 0o600);
+      fd = fs.openSync(archivePath, "a+", 0o600);
     }
     try {
       const size = fs.fstatSync(fd).size;
@@ -109,8 +139,8 @@ async function appendVisit(directory, message) {
     }
   } finally {
     fs.closeSync(lock);
-    fs.unlinkSync(files.lock);
+    fs.unlinkSync(lockPath);
   }
 }
 
-module.exports = { appendVisit, archiveStatus, readPublicKeys, paths, validateVisit };
+module.exports = { appendVisit, appendBookmark, archiveStatus, readPublicKeys, paths, validateVisit };

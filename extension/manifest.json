@@ -4,9 +4,10 @@
   "version": "1.0.0",
   "description": "Seals navigation events with a local native host.",
   "incognito": "not_allowed",
-  "permissions": ["nativeMessaging", "webNavigation", "storage"],
+  "permissions": ["nativeMessaging", "webNavigation", "storage", "activeTab"],
   "action": {
-    "default_title": "Edge History PQ Collector"
+    "default_title": "Encrypted bookmarks and history",
+    "default_popup": "popup.html"
   },
   "options_page": "management.html",
   "background": {

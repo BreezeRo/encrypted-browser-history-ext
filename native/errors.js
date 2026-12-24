@@ -2,6 +2,7 @@
 
 const MESSAGES = {
   visitInvalid: "The native host rejected an invalid visit.",
+  bookmarkInvalid: "The native host rejected an invalid bookmark. Use an HTTP(S) URL and a title of at most 4096 UTF-8 bytes.",
   publicKeysMissing: "Public keys are missing. Run key initialization outside Edge.",
   publicKeysInvalid: "Public keys are invalid. Restore the correct public key file.",
   cryptoUnavailable: "Required X25519, ML-KEM-768, or AES-256-GCM support is unavailable.",

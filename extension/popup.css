@@ -1,0 +1,26 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+body { width: 340px; max-height: 600px; overflow-y: auto; margin: 0; background: Canvas; color: CanvasText; }
+main { padding: 16px; }
+h1 { font-size: 1.25rem; margin: 0; }
+header, footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+p { margin: 8px 0; }
+.total { font-size: 0.85rem; white-space: nowrap; }
+form { margin-top: 16px; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+input { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 5px; }
+button { padding: 7px 10px; font: inherit; cursor: pointer; background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 5px; }
+#save-bookmark { width: 100%; margin-top: 12px; background: ButtonFace; color: ButtonText; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+#page-url, #bookmarks-path { overflow-wrap: anywhere; font-size: 0.85rem; max-height: 60px; overflow-y: auto; }
+#status { margin: 14px 0; }
+#status[data-error="true"] { border-left: 3px solid #d84b4b; padding-left: 10px; }
+.note { font-size: 0.85rem; color: GrayText; }
+details { border-top: 1px solid GrayText; margin-top: 14px; padding-top: 12px; font-size: 0.85rem; }
+summary { cursor: pointer; }
+code { display: block; overflow-wrap: anywhere; }

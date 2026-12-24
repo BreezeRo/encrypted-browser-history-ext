@@ -44,30 +44,35 @@ function checkArchive(directory) {
   }
   if (!dirStat.isDirectory()) throw new ArchiverError("archivePathInvalid");
   fs.accessSync(directory, fs.constants.W_OK);
-  const status = archiveStatus(directory);
-  if (!status.archiveExists) return;
-  const fd = fs.openSync(status.archivePath, "r+");
-  try {
-    const size = fs.fstatSync(fd).size;
-    if (size > 0) {
-      const lastByte = Buffer.alloc(1);
-      if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
-        throw new ArchiverError("archiveIncomplete");
+  for (const kind of ["history", "bookmarks"]) {
+    const status = archiveStatus(directory, kind);
+    if (!status.archiveExists) continue;
+    const fd = fs.openSync(status.archivePath, "r+");
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size > 0) {
+        const lastByte = Buffer.alloc(1);
+        if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
+          throw new ArchiverError("archiveIncomplete");
+        }
       }
+    } finally {
+      fs.closeSync(fd);
     }
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
 function checkLock(directory) {
-  try {
-    fs.statSync(paths(directory).lock);
-  } catch (error) {
-    if (error.code === "ENOENT") return;
-    throw error;
+  const files = paths(directory);
+  for (const lockPath of [files.lock, files.bookmarksLock]) {
+    try {
+      fs.statSync(lockPath);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    throw new ArchiverError("archiveLockBusy");
   }
-  throw new ArchiverError("archiveLockBusy");
 }
 
 function healthCheck(directory) {

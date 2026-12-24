@@ -11,7 +11,7 @@ const DIAGNOSTICS = {
   timestampsVisible: { level: "warning", message: "Archive timestamps will be visible for new visits. Visit timestamps remain encrypted." },
   archiveMissing: { level: "warning", message: "Native host confirmed the archive is missing. The stored page counter was reset." },
   archiveRecreated: { level: "warning", message: "The archive was recreated or replaced. The stored page counter now tracks the current file." },
-  nativeTimeout: { level: "error", message: "Native host request timed out. For visits, append completion is unknown; no automatic retry was made." },
+  nativeTimeout: { level: "error", message: "Native host request timed out. For visits and bookmarks, append completion is unknown; no automatic retry was made." },
   hostNotRegistered: { level: "error", message: "Native host is not registered. Run the installer for this extension ID." },
   hostOriginDenied: { level: "error", message: "Native host access was denied. Register the host for this extension ID." },
   hostStartFailed: { level: "error", message: "Native host could not start. Check the installed Node and project paths." },
@@ -25,7 +25,18 @@ const DIAGNOSTICS = {
   archivePathInvalid: { level: "error", message: "The archive path is not a regular file." },
   archiveDirectoryMissing: { level: "error", message: "The archive directory is missing. Complete native host setup." },
   visitInvalid: { level: "error", message: "Native host rejected a visit as invalid or too large." },
+  bookmarkInvalid: { level: "error", message: "Bookmark was invalid or too large. Use an HTTP(S) page and a title of at most 1024 characters." },
+  bookmarkTabUnavailable: { level: "error", message: "The bookmark tab is unavailable. Reopen the popup on the page you want to save." },
+  bookmarkNotAllowed: { level: "error", message: "Only regular HTTP(S) pages can be bookmarked. InPrivate and browser-internal pages are excluded." },
+  bookmarkPageChanged: { level: "warning", message: "The page changed after the popup opened. Reopen the popup before saving." },
+  bookmarksMissing: { level: "warning", message: "The bookmarks archive is missing. The bookmark counter was reset." },
+  bookmarksRecreated: { level: "warning", message: "The bookmarks archive was recreated or replaced. Its counter now tracks the current file." },
+  bookmarkCountUnavailable: { level: "error", message: "The bookmark was appended, but its current archive or local count could not be verified. Open Management before retrying." },
   staleAcknowledgment: { level: "warning", message: "A delayed confirmation belonged to an older or missing archive. The current counter was not changed." }
+};
+const ARCHIVES = {
+  history: { count: "storedPageCount", path: "archivePath", id: "archiveId", request: "archive-status", missing: "archiveMissing", recreated: "archiveRecreated" },
+  bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" }
 };
 let state;
 let updates = Promise.resolve();
@@ -73,10 +84,10 @@ function responseError(response) {
     response.errorCode : "archiveFailed";
 }
 
-async function requestArchiveStatus() {
+async function requestArchiveStatus(kind = "history") {
   let response;
   try {
-    response = await nativeRequest({ type: "archive-status" });
+    response = await nativeRequest({ type: ARCHIVES[kind].request });
   } catch (error) {
     if (!(error instanceof NativeRequestError)) throw error;
     throw new ArchiveStatusError(error.code);
@@ -96,8 +107,8 @@ function updateBadge() {
   const failed = state.logs.some((entry) => DIAGNOSTICS[entry.code].level === "error");
   chrome.action.setBadgeText({ text: !state.captureEnabled ? "OFF" : failed ? "!" : "" });
   chrome.action.setTitle({
-    title: !state.captureEnabled ? "History capture paused - open management" :
-      failed ? "History capture errors - open management" : "Edge History PQ Collector - open management"
+    title: !state.captureEnabled ? "History capture paused - open popup for bookmarks or Management" :
+      failed ? "Archiver errors - open popup or Management" : "Encrypted bookmarks and history"
   });
 }
 
@@ -109,17 +120,27 @@ function storageFailure(error) {
 
 const ready = chrome.storage.local.get("management").then((stored) => {
   if (stored.management === undefined) {
-    state = { captureEnabled: true, encryptTimestamps: true, storedPageCount: 0, archivePath: null, archiveId: null, logs: [] };
+    state = {
+      captureEnabled: true, encryptTimestamps: true,
+      storedPageCount: 0, archivePath: null, archiveId: null,
+      storedBookmarkCount: 0, bookmarksPath: null, bookmarksId: null, logs: []
+    };
   } else {
     const saved = stored.management;
     if (!saved || typeof saved.captureEnabled !== "boolean" ||
         (saved.encryptTimestamps !== undefined && typeof saved.encryptTimestamps !== "boolean") ||
         (saved.storedPageCount !== undefined &&
           (!Number.isSafeInteger(saved.storedPageCount) || saved.storedPageCount < 0)) ||
+        (saved.storedBookmarkCount !== undefined &&
+          (!Number.isSafeInteger(saved.storedBookmarkCount) || saved.storedBookmarkCount < 0)) ||
         (saved.archivePath !== undefined && saved.archivePath !== null &&
           (typeof saved.archivePath !== "string" || !saved.archivePath || saved.archivePath.length > 32767)) ||
         (saved.archiveId !== undefined && saved.archiveId !== null &&
           (typeof saved.archiveId !== "string" || !/^\d+:\d+:\d+$/.test(saved.archiveId))) ||
+        (saved.bookmarksPath !== undefined && saved.bookmarksPath !== null &&
+          (typeof saved.bookmarksPath !== "string" || !saved.bookmarksPath || saved.bookmarksPath.length > 32767)) ||
+        (saved.bookmarksId !== undefined && saved.bookmarksId !== null &&
+          (typeof saved.bookmarksId !== "string" || !/^\d+:\d+:\d+$/.test(saved.bookmarksId))) ||
         !Array.isArray(saved.logs) ||
         saved.logs.length > 100 || saved.logs.some((entry) =>
           !entry || typeof entry.code !== "string" || !Object.hasOwn(DIAGNOSTICS, entry.code) ||
@@ -133,6 +154,9 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       storedPageCount: saved.storedPageCount ?? 0,
       archivePath: saved.archivePath ?? null,
       archiveId: saved.archiveId ?? null,
+      storedBookmarkCount: saved.storedBookmarkCount ?? 0,
+      bookmarksPath: saved.bookmarksPath ?? null,
+      bookmarksId: saved.bookmarksId ?? null,
       logs: saved.logs.map(({ timestamp, code }) => ({ timestamp, code }))
     };
   }
@@ -161,24 +185,66 @@ function changeState(change) {
   return result;
 }
 
-function refreshArchiveStatus() {
+function refreshArchiveStatus(kind = "history") {
+  const fields = ARCHIVES[kind];
   return changeState(async (current) => {
-    const status = await requestArchiveStatus();
+    const status = await requestArchiveStatus(kind);
     const reset = !status.archiveExists ?
-      current.storedPageCount !== 0 || current.archiveId !== null :
-      current.archiveId !== null && current.archiveId !== status.archiveId;
-    if (!reset && current.archivePath === status.archivePath && current.archiveId === status.archiveId) return current;
+      current[fields.count] !== 0 || current[fields.id] !== null :
+      current[fields.id] !== null && current[fields.id] !== status.archiveId;
+    if (!reset && current[fields.path] === status.archivePath && current[fields.id] === status.archiveId) return current;
     return {
       ...current,
-      archivePath: status.archivePath,
-      archiveId: status.archiveId,
-      storedPageCount: reset ? 0 : current.storedPageCount,
+      [fields.path]: status.archivePath,
+      [fields.id]: status.archiveId,
+      [fields.count]: reset ? 0 : current[fields.count],
       logs: reset ? [...current.logs, {
         timestamp: new Date().toISOString(),
-        code: status.archiveExists ? "archiveRecreated" : "archiveMissing"
+        code: status.archiveExists ? fields.recreated : fields.missing
       }].slice(-100) : current.logs
     };
   });
+}
+
+async function checkArchive(kind) {
+  try {
+    await refreshArchiveStatus(kind);
+    return { ok: true };
+  } catch (error) {
+    if (!(error instanceof ArchiveStatusError)) throw error;
+    return { ok: false, error: error.message };
+  }
+}
+
+async function recordConfirmation(response, kind) {
+  const fields = ARCHIVES[kind];
+  let confirmed = true;
+  await changeState(async (current) => {
+    if (response.archiveId !== undefined && current[fields.id] !== response.archiveId) {
+      const status = await requestArchiveStatus(kind);
+      if (!status.archiveExists || status.archiveId !== response.archiveId) {
+        confirmed = false;
+        console.warn(DIAGNOSTICS.staleAcknowledgment.message);
+        return { ...current, logs: [...current.logs, {
+          timestamp: new Date().toISOString(), code: "staleAcknowledgment"
+        }].slice(-100) };
+      }
+    }
+    const reset = response.archiveId !== undefined &&
+      (current[fields.id] !== null ? current[fields.id] !== response.archiveId : response.archiveCreated);
+    const count = reset ? 0 : current[fields.count];
+    if (count === Number.MAX_SAFE_INTEGER) throw new Error("Stored page counter exceeded its supported range");
+    return {
+      ...current,
+      [fields.count]: count + 1,
+      [fields.path]: response.archivePath ?? current[fields.path],
+      [fields.id]: response.archiveId ?? current[fields.id],
+      logs: reset && current[fields.count] !== 0 ? [...current.logs, {
+        timestamp: new Date().toISOString(), code: fields.recreated
+      }].slice(-100) : current.logs
+    };
+  });
+  return confirmed;
 }
 
 async function runHealthCheck() {
@@ -213,15 +279,80 @@ function report(code) {
   }));
 }
 
-chrome.action.onClicked.addListener(() => {
-  chrome.runtime.openOptionsPage().catch(storageFailure);
-});
+function bookmarkTab(tabId) {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime.lastError || !tab) reject(new NativeRequestError("bookmarkTabUnavailable"));
+        else resolve(tab);
+      });
+    } catch (error) {
+      console.error("Bookmark tab lookup could not start:", error);
+      reject(new NativeRequestError("bookmarkTabUnavailable"));
+    }
+  });
+}
+
+async function saveBookmark(message) {
+  if (!Number.isInteger(message.tabId) || message.tabId < 0 ||
+      typeof message.url !== "string" || typeof message.title !== "string" || message.title.length > 1024) {
+    throw new NativeRequestError("bookmarkInvalid");
+  }
+  const tab = await bookmarkTab(message.tabId);
+  if (tab.incognito || typeof tab.url !== "string" || !/^https?:\/\//i.test(tab.url)) {
+    throw new NativeRequestError("bookmarkNotAllowed");
+  }
+  if (tab.url !== message.url) throw new NativeRequestError("bookmarkPageChanged");
+  const response = await nativeRequest({
+    type: state.encryptTimestamps ? "bookmark-private-timestamps" : "bookmark",
+    bookmark: {
+      timestamp: new Date().toISOString(),
+      url: tab.url,
+      title: message.title.trim() || tab.title || tab.url
+    }
+  });
+  if (response?.ok === false) throw new NativeRequestError(responseError(response));
+  if (response?.ok !== true || typeof response.bookmarksPath !== "string" ||
+      !response.bookmarksPath || response.bookmarksPath.length > 32767 ||
+      typeof response.archiveId !== "string" || !/^\d+:\d+:\d+$/.test(response.archiveId) ||
+      typeof response.archiveCreated !== "boolean") {
+    throw new NativeRequestError("invalidResponse");
+  }
+  let confirmed;
+  try {
+    confirmed = await recordConfirmation({
+      archivePath: response.bookmarksPath, archiveId: response.archiveId, archiveCreated: response.archiveCreated
+    }, "bookmarks");
+  } catch (error) {
+    console.error("Bookmark count update failed:", error);
+    throw new NativeRequestError("bookmarkCountUnavailable");
+  }
+  if (!confirmed) return { ok: false, error: DIAGNOSTICS.staleAcknowledgment.message, uncertain: true };
+  return { ok: true, bookmarksPath: state.bookmarksPath, storedBookmarkCount: state.storedBookmarkCount };
+}
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("management.html")) return;
+  if (sender.id !== chrome.runtime.id) return;
+  const popup = sender.url === chrome.runtime.getURL("popup.html");
+  if (!popup && sender.url !== chrome.runtime.getURL("management.html")) return;
   (async () => {
     await ready;
+    if (popup) {
+      if (message?.type === "get-popup-state") {
+        const bookmarksCheck = await checkArchive("bookmarks");
+        respond({
+          ok: true, encryptTimestamps: state.encryptTimestamps, captureEnabled: state.captureEnabled,
+          storedBookmarkCount: state.storedBookmarkCount, bookmarksPath: state.bookmarksPath, bookmarksCheck
+        });
+      } else if (message?.type === "save-bookmark") {
+        respond(await saveBookmark(message));
+      } else {
+        throw new Error("Invalid popup request");
+      }
+      return;
+    }
     let archiveCheck = null;
+    let bookmarksCheck = null;
     let healthCheck = null;
     if (message?.type === "set-enabled" && typeof message.enabled === "boolean") {
       await changeState((current) => ({
@@ -246,13 +377,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     } else if (message?.type === "clear-logs") {
       await changeState((current) => ({ ...current, logs: [] }));
     } else if (message?.type === "get-state") {
-      try {
-        await refreshArchiveStatus();
-        archiveCheck = { ok: true };
-      } catch (error) {
-        if (!(error instanceof ArchiveStatusError)) throw error;
-        archiveCheck = { ok: false, error: error.message };
-      }
+      archiveCheck = await checkArchive("history");
+      bookmarksCheck = await checkArchive("bookmarks");
     } else if (message?.type === "health-check") {
       healthCheck = await runHealthCheck();
     } else {
@@ -264,14 +390,22 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       captureEnabled: state.captureEnabled,
       encryptTimestamps: state.encryptTimestamps,
       storedPageCount: state.storedPageCount,
+      storedBookmarkCount: state.storedBookmarkCount,
       archivePath: state.archivePath,
       archiveCheck,
+      bookmarksPath: state.bookmarksPath,
+      bookmarksCheck,
       healthCheck,
       logs: state.logs.map((entry) => ({ ...entry, ...DIAGNOSTICS[entry.code] }))
     });
   })().catch((error) => {
-    console.error("Management request failed:", error);
-    respond({ ok: false, error: error.message });
+    if (popup && error instanceof NativeRequestError) {
+      report(error.code);
+      respond({ ok: false, error: error.message, uncertain: ["nativeTimeout", "invalidResponse", "bookmarkCountUnavailable"].includes(error.code) });
+    } else {
+      console.error("Extension request failed:", error);
+      respond({ ok: false, error: "Extension settings or request could not be accessed. Check the service worker console." });
+    }
   });
   return true;
 });
@@ -300,32 +434,7 @@ function captureNavigation(event, kind) {
           typeof response.archiveCreated !== "boolean")) {
       report("invalidResponse");
     } else {
-      await changeState(async (current) => {
-        if (response.archiveId !== undefined && current.archiveId !== response.archiveId) {
-          const status = await requestArchiveStatus();
-          if (!status.archiveExists || status.archiveId !== response.archiveId) {
-            console.warn(DIAGNOSTICS.staleAcknowledgment.message);
-            return { ...current, logs: [...current.logs, {
-              timestamp: new Date().toISOString(), code: "staleAcknowledgment"
-            }].slice(-100) };
-          }
-        }
-        const reset = response.archiveId !== undefined &&
-          (current.archiveId !== null ? current.archiveId !== response.archiveId : response.archiveCreated);
-        const count = reset ? 0 : current.storedPageCount;
-        if (count === Number.MAX_SAFE_INTEGER) {
-          throw new Error("Stored page counter exceeded its supported range");
-        }
-        return {
-          ...current,
-          storedPageCount: count + 1,
-          archivePath: response.archivePath ?? current.archivePath,
-          archiveId: response.archiveId ?? current.archiveId,
-          logs: reset && current.storedPageCount !== 0 ? [...current.logs, {
-            timestamp: new Date().toISOString(), code: "archiveRecreated"
-          }].slice(-100) : current.logs
-        };
-      });
+      await recordConfirmation(response, "history");
     }
   }).catch((error) => {
     if (error instanceof NativeRequestError) report(error.code);

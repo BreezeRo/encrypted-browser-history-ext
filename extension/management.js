@@ -8,7 +8,9 @@ const status = document.getElementById("status");
 const logs = document.getElementById("logs");
 const empty = document.getElementById("empty-logs");
 const pageCount = document.getElementById("stored-page-count");
+const bookmarkCount = document.getElementById("stored-bookmark-count");
 const archivePath = document.getElementById("archive-path");
+const bookmarksPath = document.getElementById("bookmarks-path");
 const healthButton = document.getElementById("health-check");
 const healthStatus = document.getElementById("health-status");
 const healthChecks = document.getElementById("health-checks");
@@ -16,8 +18,8 @@ const HEALTH_LABELS = {
   nativeHost: "Native host connection and protocol",
   crypto: "X25519, ML-KEM-768, and AES-256-GCM",
   publicKeys: "Recipient public keys",
-  archive: "Archive directory and file access",
-  lock: "Archive lock availability"
+  archive: "History and bookmark archive access",
+  lock: "History and bookmark lock availability"
 };
 let busy = false;
 let refreshPending = false;
@@ -32,15 +34,22 @@ async function request(message) {
     if (!Number.isSafeInteger(response.storedPageCount) || response.storedPageCount < 0) {
       throw new Error("Management service returned an invalid stored page count. Reload the extension.");
     }
+    if (!Number.isSafeInteger(response.storedBookmarkCount) || response.storedBookmarkCount < 0) {
+      throw new Error("Management service returned an invalid bookmark count. Reload the extension.");
+    }
     if (typeof response.encryptTimestamps !== "boolean") {
       throw new Error("Management service returned an invalid timestamp setting. Reload the extension.");
     }
     pageCount.textContent = response.storedPageCount.toLocaleString();
-    archivePath.textContent = response.archivePath || "Not reported yet. Refresh to check the native host.";
+    bookmarkCount.textContent = response.storedBookmarkCount.toLocaleString();
+    archivePath.textContent = response.archivePath || "Not reported yet.";
+    bookmarksPath.textContent = response.bookmarksPath || "Not reported yet.";
     capture.checked = response.captureEnabled;
     encryptTimestamps.checked = response.encryptTimestamps;
     if (response.healthCheck) {
       healthStatus.textContent = response.healthCheck.ok ? "All setup checks passed." : "One or more setup checks failed.";
+      healthStatus.dataset.error = String(!response.healthCheck.ok);
+      if (!response.healthCheck.ok) document.getElementById("health-details").open = true;
       healthChecks.replaceChildren();
       for (const check of response.healthCheck.checks) {
         const item = document.createElement("li");
@@ -60,12 +69,14 @@ async function request(message) {
       logs.append(item);
     }
     empty.hidden = response.logs.length !== 0;
-    status.textContent = response.captureEnabled ?
-      "Capture enabled. Check diagnostics for reported failures; this is not proof that every visit was archived." :
-      "Capture paused. New visits will not be archived.";
-    status.dataset.error = "false";
-    if (response.archiveCheck?.ok === false) {
-      status.textContent = `Archive check failed: ${response.archiveCheck.error} Settings and diagnostics remain available.`;
+    const issues = response.logs.filter((entry) => entry.level !== "info").length;
+    status.textContent = `Capture ${response.captureEnabled ? "on" : "paused"}.${issues ? ` ${issues} issue${issues === 1 ? "" : "s"} logged.` : ""}`;
+    status.dataset.error = String(issues > 0);
+    const failures = [["History", response.archiveCheck], ["Bookmarks", response.bookmarksCheck]]
+      .filter(([, check]) => check?.ok === false)
+      .map(([label, check]) => `${label} check failed: ${check.error}`);
+    if (failures.length) {
+      status.textContent = failures.join(" ");
       status.dataset.error = "true";
     }
     capture.disabled = false;
@@ -76,7 +87,9 @@ async function request(message) {
     status.textContent = `Unable to access management: ${error.message}`;
     status.dataset.error = "true";
     pageCount.textContent = "Unavailable";
+    bookmarkCount.textContent = "Unavailable";
     archivePath.textContent = "Unavailable";
+    bookmarksPath.textContent = "Unavailable";
     if (message.type === "health-check") {
       healthStatus.textContent = "Health check could not be completed.";
       healthChecks.replaceChildren();

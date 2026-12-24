@@ -55,6 +55,28 @@ function nativeMessage(localAppData, payload) {
   });
 }
 
+async function readCommand(root, command) {
+  const script = `
+    process.stdin.isTTY = true;
+    process.stdin.setRawMode = () => process.stdin;
+    process.stderr.isTTY = true;
+    const cli = require(process.argv[1]);
+    process.argv = [process.execPath, process.argv[1], ${JSON.stringify(command)}];
+    cli.main().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  `;
+  const child = spawn(process.execPath, ["-e", script, path.join(__dirname, "..", "native", "cli.js")], {
+    env: { ...process.env, LOCALAPPDATA: root },
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  const output = [];
+  const errors = [];
+  child.stdout.on("data", (chunk) => output.push(chunk));
+  child.stderr.on("data", (chunk) => errors.push(chunk));
+  child.stdin.end(Buffer.concat([passphrase, Buffer.from("\r")]));
+  const [code] = await require("node:events").once(child, "close");
+  return { code, output: Buffer.concat(output), errors: Buffer.concat(errors) };
+}
+
 test("seals and opens a visit; rejects wrong passphrases and altered authenticated fields", () => {
   const first = seal(visit, keys.publicKeys);
   const second = seal(visit, keys.publicKeys);
@@ -231,32 +253,92 @@ test("reader CLI prompts for a passphrase and reads mixed visible/encrypted time
   fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
   await appendVisit(dir, { type: "visit", visit });
   await appendVisit(dir, { type: "visit-private-timestamps", visit });
-  const script = `
-    process.stdin.isTTY = true;
-    process.stdin.setRawMode = () => process.stdin;
-    process.stderr.isTTY = true;
-    const cli = require(process.argv[1]);
-    process.argv = [process.execPath, process.argv[1], "read"];
-    cli.main().catch((error) => { console.error(error.message); process.exitCode = 1; });
-  `;
-  const child = spawn(process.execPath, ["-e", script, path.join(__dirname, "..", "native", "cli.js")], {
-    env: { ...process.env, LOCALAPPDATA: root },
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-  const output = [];
-  const errors = [];
-  child.stdout.on("data", (chunk) => output.push(chunk));
-  child.stderr.on("data", (chunk) => errors.push(chunk));
-  child.stdin.end(Buffer.concat([passphrase, Buffer.from("\r")]));
-  const [code] = await require("node:events").once(child, "close");
-  assert.equal(code, 0, Buffer.concat(errors).toString());
-  const records = Buffer.concat(output).toString().trimEnd().split("\n").map((line) => JSON.parse(line));
+  const { code, output, errors } = await readCommand(root, "read");
+  assert.equal(code, 0, errors.toString());
+  const records = output.toString().trimEnd().split("\n").map((line) => JSON.parse(line));
   assert.equal(records.length, 2);
   assert.deepEqual(records[0], visit);
   const { archiveTimestamp, ...originalVisit } = records[1];
   assert.deepEqual(originalVisit, visit);
   assert.ok(Number.isFinite(Date.parse(archiveTimestamp)));
-  assert.ok(!Buffer.concat(errors).includes(passphrase));
+  assert.ok(!errors.includes(passphrase));
+});
+
+test("bookmarks use a separate sealed archive and lock and are readable only through the external reader", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  const missing = await nativeMessage(root, { type: "bookmark-status" });
+  assert.equal(missing.archiveExists, false);
+  assert.equal(missing.archiveId, null);
+  assert.equal(missing.archivePath, paths(dir).bookmarks);
+  assert.equal(fs.existsSync(paths(dir).bookmarks), false);
+  await appendVisit(dir, { type: "visit", visit });
+  const history = fs.readFileSync(paths(dir).archive);
+  fs.writeFileSync(paths(dir).lock, "");
+  const bookmark = { timestamp: visit.timestamp, url: visit.url, title: "Private favorite title" };
+  const response = await nativeMessage(root, { type: "bookmark-private-timestamps", bookmark });
+  assert.equal(response.ok, true);
+  assert.equal(response.bookmarksPath, paths(dir).bookmarks);
+  const status = await nativeMessage(root, { type: "bookmark-status" });
+  assert.equal(status.archiveExists, true);
+  assert.equal(status.archiveId, response.archiveId);
+  assert.equal(status.archivePath, paths(dir).bookmarks);
+  const serialized = fs.readFileSync(paths(dir).bookmarks, "utf8");
+  assert.ok(!serialized.includes(bookmark.title));
+  assert.ok(!serialized.includes(bookmark.url));
+  assert.ok(!serialized.includes(bookmark.timestamp));
+  assert.equal(JSON.parse(serialized).timestamp, null);
+  assert.deepEqual(fs.readFileSync(paths(dir).archive), history);
+  const visible = await nativeMessage(root, { type: "bookmark", bookmark });
+  assert.equal(visible.ok, true);
+  const visibleRecord = JSON.parse(fs.readFileSync(paths(dir).bookmarks, "utf8").trimEnd().split("\n")[1]);
+  assert.equal(typeof visibleRecord.timestamp, "string");
+  assert.deepEqual(open(visibleRecord, privateKeys), { kind: "bookmark", ...bookmark });
+  const { code, output, errors } = await readCommand(root, "read-bookmarks");
+  assert.equal(code, 0, errors.toString());
+  const records = output.toString().trimEnd().split("\n").map((line) => JSON.parse(line));
+  assert.equal(records.length, 2);
+  const { archiveTimestamp, ...decrypted } = records[0];
+  assert.deepEqual(decrypted, { kind: "bookmark", ...bookmark });
+  assert.deepEqual(records[1], { kind: "bookmark", ...bookmark });
+  assert.ok(Number.isFinite(Date.parse(archiveTimestamp)));
+  assert.ok(!errors.includes(passphrase));
+  fs.unlinkSync(paths(dir).lock);
+  fs.writeFileSync(paths(dir).bookmarksLock, "");
+  const health = await nativeMessage(root, { type: "health-check" });
+  assert.equal(health.checks.find((check) => check.id === "lock").errorCode, "archiveLockBusy");
+  assert.equal(fs.existsSync(paths(dir).bookmarksLock), true);
+});
+
+test("invalid bookmarks are rejected without creating either archive", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  for (const bookmark of [
+    { timestamp: visit.timestamp, url: "javascript:alert(1)", title: "Title" },
+    { timestamp: visit.timestamp, url: visit.url, title: "x".repeat(4097) }
+  ]) {
+    const response = await nativeMessage(root, { type: "bookmark", bookmark });
+    assert.equal(response.errorCode, "bookmarkInvalid");
+  }
+  assert.equal(fs.existsSync(paths(dir).bookmarks), false);
+  assert.equal(fs.existsSync(paths(dir).archive), false);
+});
+
+test("bookmark reader rejects history records substituted into the bookmark file", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  fs.writeFileSync(paths(dir).bookmarks, JSON.stringify(seal(visit, keys.publicKeys)) + "\n");
+  const { code, output } = await readCommand(root, "read-bookmarks");
+  assert.equal(code, 1);
+  assert.equal(output.length, 0);
 });
 
 test("rejects malformed visits and refuses to append after an incomplete record", async (t) => {
