@@ -8,7 +8,7 @@ const { Writable } = require("node:stream");
 const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { generateKeys, unlockPrivate, open, MAX_RECORD } = require("./crypto");
-const { appendVisit, appendBookmark, archiveStatus, paths } = require("./archive");
+const { appendVisit, appendBookmark, appendCapture, archiveStatus, listArchives, checkArchiveTail, paths } = require("./archive");
 const { healthCheck } = require("./health");
 const { classifyError } = require("./errors");
 
@@ -136,10 +136,13 @@ function nativeHost(dir) {
         sendResponse({ ok: true, ...healthCheck(dir) });
       } else if (message?.type === "bookmark" || message?.type === "bookmark-private-timestamps") {
         const result = await appendBookmark(dir, message);
-        sendResponse({ ok: true, bookmarksPath: paths(dir).bookmarks, ...result });
+        sendResponse({ ok: true, bookmarksPath: result.archivePath, ...result });
+      } else if (["session", "session-private-timestamps", "clip", "clip-private-timestamps"].includes(message?.type)) {
+        const kind = message.type.startsWith("session") ? "session" : "clip";
+        sendResponse({ ok: true, ...await appendCapture(dir, message, kind) });
       } else {
         const result = await appendVisit(dir, message);
-        sendResponse({ ok: true, archivePath: paths(dir).archive, ...result });
+        sendResponse({ ok: true, ...result });
       }
     } catch (error) {
       console.error("Native host:", error);
@@ -156,7 +159,8 @@ function nativeHost(dir) {
 
 async function readArchive(dir, kind = "history") {
   const files = paths(dir);
-  const archivePath = kind === "bookmarks" ? files.bookmarks : files.archive;
+  const archives = listArchives(dir, kind);
+  if (!archives.length) throw new Error("No archive exists for this record type");
   const publicKeys = JSON.parse(fs.readFileSync(files.publicKeys, "utf8"));
   const encrypted = JSON.parse(fs.readFileSync(files.privateKeys, "utf8"));
   const passphrase = await secretPrompt("Passphrase: ");
@@ -166,31 +170,30 @@ async function readArchive(dir, kind = "history") {
   } finally {
     passphrase.fill(0);
   }
-  const fd = fs.openSync(archivePath, "r");
-  try {
-    const size = fs.fstatSync(fd).size;
-    if (size > 0) {
-      const lastByte = Buffer.alloc(1);
-      if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
-        throw new Error("Archive has an incomplete last record");
-      }
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  const lines = readline.createInterface({ input: fs.createReadStream(archivePath, { encoding: "utf8" }), crlfDelay: Infinity });
-  let lineNumber = 0;
-  for await (const line of lines) {
-    lineNumber++;
-    let visit;
+  for (const { archivePath } of archives) {
+    const fd = fs.openSync(archivePath, "r");
     try {
-      if (!line || Buffer.byteLength(line, "utf8") > MAX_RECORD) throw new Error("Invalid record size");
-      visit = open(JSON.parse(line), keys);
-      if (kind === "bookmarks" && visit?.kind !== "bookmark") throw new Error("Invalid bookmark record");
-    } catch {
-      throw new Error(`Cannot authenticate or parse archive record ${lineNumber}`);
+      checkArchiveTail(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    if (!process.stdout.write(JSON.stringify(visit) + "\n")) await once(process.stdout, "drain");
+  }
+  for (const { archivePath } of archives) {
+    const lines = readline.createInterface({ input: fs.createReadStream(archivePath, { encoding: "utf8" }), crlfDelay: Infinity });
+    let lineNumber = 0;
+    for await (const line of lines) {
+      lineNumber++;
+      let visit;
+      try {
+        if (!line || Buffer.byteLength(line, "utf8") > MAX_RECORD) throw new Error("Invalid record size");
+        visit = open(JSON.parse(line), keys);
+        const expected = { bookmarks: "bookmark", sessions: "session", clips: "clip" }[kind];
+        if (expected ? visit?.kind !== expected : visit?.kind !== undefined) throw new Error("Invalid record type");
+      } catch {
+        throw new Error(`Cannot authenticate or parse ${path.basename(archivePath)} record ${lineNumber}`);
+      }
+      if (!process.stdout.write(JSON.stringify(visit) + "\n")) await once(process.stdout, "drain");
+    }
   }
 }
 
@@ -207,7 +210,9 @@ async function main() {
   else if (command === "native") nativeHost(dir);
   else if (command === "read" && process.argv.length === 3) await readArchive(dir);
   else if (command === "read-bookmarks" && process.argv.length === 3) await readArchive(dir, "bookmarks");
-  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|read-bookmarks|doctor>");
+  else if (command === "read-sessions" && process.argv.length === 3) await readArchive(dir, "sessions");
+  else if (command === "read-clips" && process.argv.length === 3) await readArchive(dir, "clips");
+  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|read-bookmarks|read-sessions|read-clips|doctor>");
 }
 
 if (require.main === module) {

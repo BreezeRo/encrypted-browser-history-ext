@@ -21,6 +21,7 @@ section { border-top: 1px solid GrayText; padding: 20px 0; }
 .setting p { margin-left: 28px; }
 .toggle { display: flex; gap: 10px; align-items: center; font-weight: 600; }
 input { width: 18px; height: 18px; margin: 0; }
+textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 6px; padding: 8px; resize: vertical; font: inherit; background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 5px; }
 button { font: inherit; padding: 6px 10px; border: 1px solid GrayText; border-radius: 5px; background: Canvas; color: CanvasText; cursor: pointer; }
 button:disabled { cursor: default; }
 :focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }

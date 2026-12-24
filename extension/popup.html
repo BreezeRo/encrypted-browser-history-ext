@@ -10,8 +10,8 @@
 <body>
   <main>
     <header>
-      <h1>Bookmarks</h1>
-      <p class="total"><output id="stored-bookmark-count" aria-label="Stored bookmarks" aria-live="polite">Unavailable</output> saved</p>
+      <h1>Archive</h1>
+      <p class="total"><output id="stored-bookmark-count" aria-label="Stored bookmarks" aria-live="polite">Unavailable</output> bookmarks</p>
     </header>
     <p class="note">Encrypted. Save-only.</p>
     <p id="page-url">Loading current page...</p>
@@ -20,6 +20,8 @@
       <input id="bookmark-title" type="text" maxlength="1024" autocomplete="off" disabled>
       <button id="save-bookmark" type="submit" disabled>Save encrypted bookmark</button>
     </form>
+    <button id="save-session" type="button" disabled>Save window snapshot</button>
+    <p class="note">Right-click selected text to save an encrypted clip.</p>
     <p id="status" role="status" aria-live="polite">Loading...</p>
     <footer>
       <p id="timestamp-mode" class="note"></p>
@@ -28,8 +30,11 @@
     <details>
       <summary>File &amp; reader</summary>
       <p id="bookmarks-path" hidden></p>
+      <p id="capture-path" hidden></p>
       <p class="note">Read outside Edge. No private keys or decryption in the browser.</p>
       <code>node .\native\cli.js read-bookmarks</code>
+      <code>node .\native\cli.js read-sessions</code>
+      <code>node .\native\cli.js read-clips</code>
       <p class="note">Counted confirmations only, including repeat saves. Older records are not counted.</p>
     </details>
   </main>

@@ -2,7 +2,7 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const { paths, readPublicKeys, archiveStatus } = require("./archive");
+const { paths, readPublicKeys, listArchives, checkArchiveTail } = require("./archive");
 const { ArchiverError, classifyError } = require("./errors");
 
 function checkCrypto() {
@@ -44,27 +44,21 @@ function checkArchive(directory) {
   }
   if (!dirStat.isDirectory()) throw new ArchiverError("archivePathInvalid");
   fs.accessSync(directory, fs.constants.W_OK);
-  for (const kind of ["history", "bookmarks"]) {
-    const status = archiveStatus(directory, kind);
-    if (!status.archiveExists) continue;
-    const fd = fs.openSync(status.archivePath, "r+");
-    try {
-      const size = fs.fstatSync(fd).size;
-      if (size > 0) {
-        const lastByte = Buffer.alloc(1);
-        if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
-          throw new ArchiverError("archiveIncomplete");
-        }
+  for (const kind of ["history", "bookmarks", "sessions", "clips"]) {
+    for (const file of listArchives(directory, kind)) {
+      const fd = fs.openSync(file.archivePath, "r+");
+      try {
+        checkArchiveTail(fd);
+      } finally {
+        fs.closeSync(fd);
       }
-    } finally {
-      fs.closeSync(fd);
     }
   }
 }
 
 function checkLock(directory) {
   const files = paths(directory);
-  for (const lockPath of [files.lock, files.bookmarksLock]) {
+  for (const lockPath of [files.lock, files.bookmarksLock, files.sessionsLock, files.clipsLock]) {
     try {
       fs.statSync(lockPath);
     } catch (error) {

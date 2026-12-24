@@ -11,7 +11,7 @@ const DIAGNOSTICS = {
   timestampsVisible: { level: "warning", message: "Archive timestamps will be visible for new visits. Visit timestamps remain encrypted." },
   archiveMissing: { level: "warning", message: "Native host confirmed the archive is missing. The stored page counter was reset." },
   archiveRecreated: { level: "warning", message: "The archive was recreated or replaced. The stored page counter now tracks the current file." },
-  nativeTimeout: { level: "error", message: "Native host request timed out. For visits and bookmarks, append completion is unknown; no automatic retry was made." },
+  nativeTimeout: { level: "error", message: "Native host request timed out. Append completion for a save is unknown; no automatic retry was made." },
   hostNotRegistered: { level: "error", message: "Native host is not registered. Run the installer for this extension ID." },
   hostOriginDenied: { level: "error", message: "Native host access was denied. Register the host for this extension ID." },
   hostStartFailed: { level: "error", message: "Native host could not start. Check the installed Node and project paths." },
@@ -32,11 +32,22 @@ const DIAGNOSTICS = {
   bookmarksMissing: { level: "warning", message: "The bookmarks archive is missing. The bookmark counter was reset." },
   bookmarksRecreated: { level: "warning", message: "The bookmarks archive was recreated or replaced. Its counter now tracks the current file." },
   bookmarkCountUnavailable: { level: "error", message: "The bookmark was appended, but its current archive or local count could not be verified. Open Management before retrying." },
+  sessionInvalid: { level: "error", message: "Save 1-200 regular HTTP(S) tabs, with titles of at most 4096 UTF-8 bytes and a combined payload below 512 KiB." },
+  sessionTabsUnavailable: { level: "error", message: "Could not inspect the selected window. No session was saved." },
+  clipInvalid: { level: "error", message: "Select nonempty text of at most 256 KiB on a regular HTTP(S) page. The complete clip must fit below 512 KiB." },
+  capturePageChanged: { level: "warning", message: "The page changed before the save. Select the text again or reopen the popup." },
+  sessionSaved: { level: "info", message: "The native host confirmed an encrypted tab-session append." },
+  clipSaved: { level: "info", message: "The native host confirmed an encrypted selected-text append." },
+  captureLogUnavailable: { level: "error", message: "The capture was appended, but its local confirmation log could not be saved. Check Management before retrying." },
+  contextMenuFailed: { level: "error", message: "The selected-text menu could not be installed. Reload the extension and check its permissions." },
+  exclusionsUpdated: { level: "info", message: "History domain exclusions were updated. Manual saves are unaffected." },
+  archiveSegmentMissing: { level: "error", message: "An archive segment is missing or incorrectly numbered. Restore the complete set outside Edge." },
+  archiveRotationLimit: { level: "error", message: "The archive segment numbering limit was reached. Preserve the archives and configure a new installation outside Edge." },
   staleAcknowledgment: { level: "warning", message: "A delayed confirmation belonged to an older or missing archive. The current counter was not changed." }
 };
 const ARCHIVES = {
-  history: { count: "storedPageCount", path: "archivePath", id: "archiveId", request: "archive-status", missing: "archiveMissing", recreated: "archiveRecreated" },
-  bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" }
+  history: { count: "storedPageCount", path: "archivePath", id: "archiveId", ids: "archiveIds", request: "archive-status", missing: "archiveMissing", recreated: "archiveRecreated" },
+  bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", ids: "bookmarksIds", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" }
 };
 let state;
 let updates = Promise.resolve();
@@ -47,6 +58,40 @@ class NativeRequestError extends Error {
   }
 }
 class ArchiveStatusError extends NativeRequestError {}
+class ExclusionError extends Error {
+  constructor() { super("Enter up to 100 domain names (one per line), not URLs, paths, ports, or wildcard rules."); }
+}
+
+function normalizeDomains(domains) {
+  if (!Array.isArray(domains) || domains.length > 100) throw new ExclusionError();
+  return [...new Set(domains.map((domain) => {
+    if (typeof domain !== "string") throw new ExclusionError();
+    const value = domain.trim().replace(/\.$/, "");
+    if (!value || /[:/\\?#@%\s]/.test(value)) throw new ExclusionError();
+    let hostname;
+    try {
+      hostname = new URL(`https://${value}`).hostname.toLowerCase();
+    } catch {
+      throw new ExclusionError();
+    }
+    if (hostname.length > 253 || hostname.split(".").some((label) =>
+      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) throw new ExclusionError();
+    return hostname;
+  }))];
+}
+
+function validIds(ids) {
+  return Array.isArray(ids) && ids.every((id) => typeof id === "string" && /^\d+:\d+:\d+$/.test(id)) &&
+    new Set(ids).size === ids.length;
+}
+
+function statusIds(status) {
+  return status.archiveIds ?? (status.archiveId === null ? [] : [status.archiveId]);
+}
+
+function continuesArchive(previous, current) {
+  return current.length >= previous.length && previous.every((id, index) => id === current[index]);
+}
 
 function nativeRequest(message) {
   return new Promise((resolve, reject) => {
@@ -97,7 +142,10 @@ async function requestArchiveStatus(kind = "history") {
       typeof response.archivePath !== "string" || !response.archivePath || response.archivePath.length > 32767 ||
       (response.archiveExists ?
         typeof response.archiveId !== "string" || !/^\d+:\d+:\d+$/.test(response.archiveId) :
-        response.archiveId !== null)) {
+        response.archiveId !== null) ||
+      (response.archiveIds !== undefined && (!validIds(response.archiveIds) ||
+        (response.archiveExists ? response.archiveIds.at(-1) !== response.archiveId : response.archiveIds.length !== 0))) ||
+      (response.archiveGap !== undefined && typeof response.archiveGap !== "boolean")) {
     throw new ArchiveStatusError("invalidResponse");
   }
   return response;
@@ -122,8 +170,9 @@ const ready = chrome.storage.local.get("management").then((stored) => {
   if (stored.management === undefined) {
     state = {
       captureEnabled: true, encryptTimestamps: true,
-      storedPageCount: 0, archivePath: null, archiveId: null,
-      storedBookmarkCount: 0, bookmarksPath: null, bookmarksId: null, logs: []
+      storedPageCount: 0, archivePath: null, archiveId: null, archiveIds: [],
+      storedBookmarkCount: 0, bookmarksPath: null, bookmarksId: null, bookmarksIds: [],
+      exclusionDomains: [], logs: []
     };
   } else {
     const saved = stored.management;
@@ -141,6 +190,10 @@ const ready = chrome.storage.local.get("management").then((stored) => {
           (typeof saved.bookmarksPath !== "string" || !saved.bookmarksPath || saved.bookmarksPath.length > 32767)) ||
         (saved.bookmarksId !== undefined && saved.bookmarksId !== null &&
           (typeof saved.bookmarksId !== "string" || !/^\d+:\d+:\d+$/.test(saved.bookmarksId))) ||
+        (saved.archiveIds !== undefined && (!validIds(saved.archiveIds) ||
+          (saved.archiveIds.at(-1) ?? null) !== (saved.archiveId ?? null))) ||
+        (saved.bookmarksIds !== undefined && (!validIds(saved.bookmarksIds) ||
+          (saved.bookmarksIds.at(-1) ?? null) !== (saved.bookmarksId ?? null))) ||
         !Array.isArray(saved.logs) ||
         saved.logs.length > 100 || saved.logs.some((entry) =>
           !entry || typeof entry.code !== "string" || !Object.hasOwn(DIAGNOSTICS, entry.code) ||
@@ -154,9 +207,12 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       storedPageCount: saved.storedPageCount ?? 0,
       archivePath: saved.archivePath ?? null,
       archiveId: saved.archiveId ?? null,
+      archiveIds: saved.archiveIds ?? (saved.archiveId ? [saved.archiveId] : []),
       storedBookmarkCount: saved.storedBookmarkCount ?? 0,
       bookmarksPath: saved.bookmarksPath ?? null,
       bookmarksId: saved.bookmarksId ?? null,
+      bookmarksIds: saved.bookmarksIds ?? (saved.bookmarksId ? [saved.bookmarksId] : []),
+      exclusionDomains: saved.exclusionDomains === undefined ? [] : normalizeDomains(saved.exclusionDomains),
       logs: saved.logs.map(({ timestamp, code }) => ({ timestamp, code }))
     };
   }
@@ -185,31 +241,36 @@ function changeState(change) {
   return result;
 }
 
-function refreshArchiveStatus(kind = "history") {
+async function refreshArchiveStatus(kind = "history") {
   const fields = ARCHIVES[kind];
-  return changeState(async (current) => {
-    const status = await requestArchiveStatus(kind);
+  let status;
+  await changeState(async (current) => {
+    status = await requestArchiveStatus(kind);
+    const ids = statusIds(status);
     const reset = !status.archiveExists ?
       current[fields.count] !== 0 || current[fields.id] !== null :
-      current[fields.id] !== null && current[fields.id] !== status.archiveId;
-    if (!reset && current[fields.path] === status.archivePath && current[fields.id] === status.archiveId) return current;
+      current[fields.ids].length > 0 && !continuesArchive(current[fields.ids], ids);
+    if (!reset && current[fields.path] === status.archivePath && current[fields.id] === status.archiveId &&
+        current[fields.ids].length === ids.length && continuesArchive(current[fields.ids], ids)) return current;
     return {
       ...current,
       [fields.path]: status.archivePath,
       [fields.id]: status.archiveId,
+      [fields.ids]: ids,
       [fields.count]: reset ? 0 : current[fields.count],
-      logs: reset ? [...current.logs, {
+      logs: reset || status.archiveGap ? [...current.logs, {
         timestamp: new Date().toISOString(),
-        code: status.archiveExists ? fields.recreated : fields.missing
+        code: status.archiveGap ? "archiveSegmentMissing" : status.archiveExists ? fields.recreated : fields.missing
       }].slice(-100) : current.logs
     };
   });
+  return status;
 }
 
 async function checkArchive(kind) {
   try {
-    await refreshArchiveStatus(kind);
-    return { ok: true };
+    const status = await refreshArchiveStatus(kind);
+    return status.archiveGap ? { ok: false, error: DIAGNOSTICS.archiveSegmentMissing.message } : { ok: true };
   } catch (error) {
     if (!(error instanceof ArchiveStatusError)) throw error;
     return { ok: false, error: error.message };
@@ -220,9 +281,10 @@ async function recordConfirmation(response, kind) {
   const fields = ARCHIVES[kind];
   let confirmed = true;
   await changeState(async (current) => {
+    let status;
     if (response.archiveId !== undefined && current[fields.id] !== response.archiveId) {
-      const status = await requestArchiveStatus(kind);
-      if (!status.archiveExists || status.archiveId !== response.archiveId) {
+      status = await requestArchiveStatus(kind);
+      if (!status.archiveExists || status.archiveGap || !statusIds(status).includes(response.archiveId)) {
         confirmed = false;
         console.warn(DIAGNOSTICS.staleAcknowledgment.message);
         return { ...current, logs: [...current.logs, {
@@ -230,15 +292,18 @@ async function recordConfirmation(response, kind) {
         }].slice(-100) };
       }
     }
+    const ids = status ? statusIds(status) :
+      current[fields.ids].length === 0 && response.archiveId !== undefined ? [response.archiveId] : current[fields.ids];
     const reset = response.archiveId !== undefined &&
-      (current[fields.id] !== null ? current[fields.id] !== response.archiveId : response.archiveCreated);
+      (current[fields.ids].length > 0 ? !continuesArchive(current[fields.ids], ids) : response.archiveCreated);
     const count = reset ? 0 : current[fields.count];
     if (count === Number.MAX_SAFE_INTEGER) throw new Error("Stored page counter exceeded its supported range");
     return {
       ...current,
       [fields.count]: count + 1,
-      [fields.path]: response.archivePath ?? current[fields.path],
-      [fields.id]: response.archiveId ?? current[fields.id],
+      [fields.path]: status?.archivePath ?? response.archivePath ?? current[fields.path],
+      [fields.id]: status?.archiveId ?? response.archiveId ?? current[fields.id],
+      [fields.ids]: ids,
       logs: reset && current[fields.count] !== 0 ? [...current.logs, {
         timestamp: new Date().toISOString(), code: fields.recreated
       }].slice(-100) : current.logs
@@ -273,11 +338,131 @@ async function runHealthCheck() {
 
 function report(code) {
   console.error(DIAGNOSTICS[code].message);
-  changeState((current) => ({
+  return changeState((current) => ({
     ...current,
     logs: [...current.logs, { timestamp: new Date().toISOString(), code }].slice(-100)
   }));
 }
+
+async function sendCapture(kind, payload) {
+  const message = { type: state.encryptTimestamps ? `${kind}-private-timestamps` : kind, [kind]: payload };
+  if (new TextEncoder().encode(JSON.stringify(message)).length > 512 * 1024 - 128) {
+    throw new NativeRequestError(`${kind}Invalid`);
+  }
+  const response = await nativeRequest(message);
+  if (response?.ok === false) throw new NativeRequestError(responseError(response));
+  if (!validCaptureResponse(kind, response)) throw new NativeRequestError("invalidResponse");
+  return response;
+}
+
+function validCaptureResponse(kind, response) {
+  const archivePath = kind === "bookmark" ? response?.bookmarksPath : response?.archivePath;
+  return response?.ok === true && typeof archivePath === "string" && !!archivePath && archivePath.length <= 32767 &&
+    typeof response.archiveId === "string" && /^\d+:\d+:\d+$/.test(response.archiveId) &&
+    typeof response.archiveCreated === "boolean";
+}
+
+async function logCapture(code) {
+  try {
+    await report(code);
+  } catch (error) {
+    console.error("Capture confirmation log failed:", error);
+    throw new NativeRequestError("captureLogUnavailable");
+  }
+}
+
+async function saveSnapshot(windowId) {
+  if (!Number.isInteger(windowId) || windowId < 0) throw new NativeRequestError("sessionInvalid");
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({ windowId });
+  } catch (error) {
+    console.error("Session tab query failed:", error);
+    throw new NativeRequestError("sessionTabsUnavailable");
+  }
+  if (!Array.isArray(tabs)) throw new NativeRequestError("sessionTabsUnavailable");
+  const eligible = tabs.filter((tab) => !tab.incognito && typeof tab.url === "string" && /^https?:\/\//i.test(tab.url))
+    .sort((a, b) => a.index - b.index);
+  if (!eligible.length || eligible.length > 200 ||
+      eligible.some((tab) => !Number.isInteger(tab.index) || tab.index < 0)) throw new NativeRequestError("sessionInvalid");
+  const response = await sendCapture("session", {
+    timestamp: new Date().toISOString(),
+    tabs: eligible.map((tab) => ({ url: tab.url, title: tab.title || tab.url, index: tab.index, pinned: tab.pinned === true }))
+  });
+  await logCapture("sessionSaved");
+  return { ok: true, archivePath: response.archivePath, tabCount: eligible.length, skippedTabCount: tabs.length - eligible.length };
+}
+
+async function saveClip(info, tab) {
+  await ready;
+  if (!tab || !Number.isInteger(tab.id) || tab.incognito || info.editable ||
+      typeof info.selectionText !== "string" || !info.selectionText.trim() ||
+      new TextEncoder().encode(info.selectionText).length > 256 * 1024 ||
+      typeof info.pageUrl !== "string" || !/^https?:\/\//i.test(info.pageUrl) ||
+      (info.frameUrl !== undefined && (typeof info.frameUrl !== "string" || !/^https?:\/\//i.test(info.frameUrl)))) {
+    throw new NativeRequestError("clipInvalid");
+  }
+  if (!Number.isInteger(info.frameId) || info.frameId < 0 ||
+      typeof info.frameUrl !== "string" || !/^https?:\/\//i.test(info.frameUrl) ||
+      (info.frameId === 0 && info.frameUrl !== info.pageUrl)) {
+    throw new NativeRequestError("clipInvalid");
+  }
+  const current = await bookmarkTab(tab.id);
+  if (current.incognito) throw new NativeRequestError("clipInvalid");
+  if (current.url !== info.pageUrl) throw new NativeRequestError("capturePageChanged");
+  let result;
+  try {
+    result = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [info.frameId] },
+      func: () => ({ text: globalThis.getSelection()?.toString() || "", url: globalThis.location.href })
+    });
+  } catch (error) {
+    console.error("Could not verify selected frame:", error);
+    throw new NativeRequestError("capturePageChanged");
+  }
+  if (!Array.isArray(result) || result.length !== 1 || result[0]?.frameId !== info.frameId ||
+      result[0]?.result?.url !== info.frameUrl || result[0]?.result?.text !== info.selectionText) {
+    throw new NativeRequestError("capturePageChanged");
+  }
+  const message = {
+    type: state.encryptTimestamps ? "clip-private-timestamps" : "clip",
+    clip: {
+      timestamp: new Date().toISOString(), url: info.frameUrl, pageUrl: info.pageUrl,
+      title: current.title || info.pageUrl, text: info.selectionText
+    }
+  };
+  if (new TextEncoder().encode(JSON.stringify(message)).length > 512 * 1024 - 128) {
+    throw new NativeRequestError("clipInvalid");
+  }
+  const response = await nativeRequest(message);
+  if (response?.ok === false) throw new NativeRequestError(responseError(response));
+  if (!validCaptureResponse("clip", response)) throw new NativeRequestError("invalidResponse");
+  await logCapture("clipSaved");
+  if (state.captureEnabled && !state.logs.some((entry) => DIAGNOSTICS[entry.code].level === "error")) {
+    chrome.action.setBadgeText({ text: "OK" });
+  }
+  chrome.action.setTitle({ title: `Encrypted clip append confirmed${state.captureEnabled ? "" : " - history capture paused"} - open Management for diagnostics` });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({
+    id: "save-encrypted-clip", title: "Save encrypted clip", contexts: ["selection"],
+    documentUrlPatterns: ["http://*/*", "https://*/*"]
+  }, () => {
+    if (chrome.runtime.lastError) report("contextMenuFailed").catch(storageFailure);
+  });
+});
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== "save-encrypted-clip") return;
+  saveClip(info, tab).catch(async (error) => {
+    if (error instanceof NativeRequestError) {
+      await report(error.code);
+      chrome.action.setBadgeText({ text: "!" });
+      chrome.action.setTitle({ title: error.message });
+    }
+    else storageFailure(error);
+  }).catch(storageFailure);
+});
 
 function bookmarkTab(tabId) {
   return new Promise((resolve, reject) => {
@@ -303,21 +488,11 @@ async function saveBookmark(message) {
     throw new NativeRequestError("bookmarkNotAllowed");
   }
   if (tab.url !== message.url) throw new NativeRequestError("bookmarkPageChanged");
-  const response = await nativeRequest({
-    type: state.encryptTimestamps ? "bookmark-private-timestamps" : "bookmark",
-    bookmark: {
-      timestamp: new Date().toISOString(),
-      url: tab.url,
-      title: message.title.trim() || tab.title || tab.url
-    }
+  const response = await sendCapture("bookmark", {
+    timestamp: new Date().toISOString(),
+    url: tab.url,
+    title: message.title.trim() || tab.title || tab.url
   });
-  if (response?.ok === false) throw new NativeRequestError(responseError(response));
-  if (response?.ok !== true || typeof response.bookmarksPath !== "string" ||
-      !response.bookmarksPath || response.bookmarksPath.length > 32767 ||
-      typeof response.archiveId !== "string" || !/^\d+:\d+:\d+$/.test(response.archiveId) ||
-      typeof response.archiveCreated !== "boolean") {
-    throw new NativeRequestError("invalidResponse");
-  }
   let confirmed;
   try {
     confirmed = await recordConfirmation({
@@ -346,6 +521,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         });
       } else if (message?.type === "save-bookmark") {
         respond(await saveBookmark(message));
+      } else if (message?.type === "save-session") {
+        respond(await saveSnapshot(message.windowId));
       } else {
         throw new Error("Invalid popup request");
       }
@@ -374,6 +551,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
             code: message.enabled ? "timestampsEncrypted" : "timestampsVisible"
           }].slice(-100)
       }));
+    } else if (message?.type === "set-exclusions") {
+      const exclusionDomains = normalizeDomains(message.domains);
+      await changeState((current) => ({
+        ...current, exclusionDomains,
+        logs: [...current.logs, { timestamp: new Date().toISOString(), code: "exclusionsUpdated" }].slice(-100)
+      }));
     } else if (message?.type === "clear-logs") {
       await changeState((current) => ({ ...current, logs: [] }));
     } else if (message?.type === "get-state") {
@@ -395,13 +578,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       archiveCheck,
       bookmarksPath: state.bookmarksPath,
       bookmarksCheck,
+      exclusionDomains: state.exclusionDomains,
       healthCheck,
       logs: state.logs.map((entry) => ({ ...entry, ...DIAGNOSTICS[entry.code] }))
     });
   })().catch((error) => {
     if (popup && error instanceof NativeRequestError) {
-      report(error.code);
-      respond({ ok: false, error: error.message, uncertain: ["nativeTimeout", "invalidResponse", "bookmarkCountUnavailable"].includes(error.code) });
+      report(error.code).catch(storageFailure);
+      respond({ ok: false, error: error.message, uncertain: ["nativeTimeout", "invalidResponse", "bookmarkCountUnavailable", "captureLogUnavailable"].includes(error.code) });
+    } else if (error instanceof ExclusionError) {
+      console.error("Invalid domain exclusions:", error.message);
+      respond({ ok: false, error: error.message });
     } else {
       console.error("Extension request failed:", error);
       respond({ ok: false, error: "Extension settings or request could not be accessed. Check the service worker console." });
@@ -415,6 +602,16 @@ function captureNavigation(event, kind) {
 
   ready.then(async () => {
     if (!state.captureEnabled) return;
+    if (state.exclusionDomains.length) {
+      let hostname;
+      try {
+        hostname = new URL(event.url).hostname.toLowerCase().replace(/\.$/, "");
+      } catch {
+        report("visitInvalid").catch(storageFailure);
+        return;
+      }
+      if (state.exclusionDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))) return;
+    }
 
     const response = await nativeRequest({
       type: state.encryptTimestamps ? "visit-private-timestamps" : "visit",

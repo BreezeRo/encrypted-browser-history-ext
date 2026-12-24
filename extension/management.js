@@ -14,20 +14,25 @@ const bookmarksPath = document.getElementById("bookmarks-path");
 const healthButton = document.getElementById("health-check");
 const healthStatus = document.getElementById("health-status");
 const healthChecks = document.getElementById("health-checks");
+const domains = document.getElementById("exclusion-domains");
+const saveExclusions = document.getElementById("save-exclusions");
 const HEALTH_LABELS = {
   nativeHost: "Native host connection and protocol",
   crypto: "X25519, ML-KEM-768, and AES-256-GCM",
   publicKeys: "Recipient public keys",
-  archive: "History and bookmark archive access",
-  lock: "History and bookmark lock availability"
+  archive: "All retained archive segments",
+  lock: "History, bookmark, session, and clip locks"
 };
 let busy = false;
 let refreshPending = false;
+let rulesDirty = false;
 
 async function request(message) {
   if (busy) return;
   busy = true;
   capture.disabled = encryptTimestamps.disabled = clear.disabled = refresh.disabled = healthButton.disabled = true;
+  domains.disabled = saveExclusions.disabled = true;
+  let stateAvailable = false;
   try {
     const response = await chrome.runtime.sendMessage(message);
     if (!response?.ok) throw new Error(response?.error || "Management service did not respond.");
@@ -39,6 +44,14 @@ async function request(message) {
     }
     if (typeof response.encryptTimestamps !== "boolean") {
       throw new Error("Management service returned an invalid timestamp setting. Reload the extension.");
+    }
+    if (!Array.isArray(response.exclusionDomains) || response.exclusionDomains.some((domain) => typeof domain !== "string")) {
+      throw new Error("Management service returned invalid domain exclusions. Reload the extension.");
+    }
+    stateAvailable = true;
+    if (!rulesDirty || message.type === "set-exclusions") {
+      domains.value = response.exclusionDomains.join("\n");
+      rulesDirty = false;
     }
     pageCount.textContent = response.storedPageCount.toLocaleString();
     bookmarkCount.textContent = response.storedBookmarkCount.toLocaleString();
@@ -83,7 +96,17 @@ async function request(message) {
     encryptTimestamps.disabled = false;
     healthButton.disabled = false;
     clear.disabled = response.logs.length === 0;
+    domains.disabled = saveExclusions.disabled = false;
   } catch (error) {
+    if (message.type === "set-exclusions" && !stateAvailable) {
+      status.textContent = `Could not save exclusions: ${error.message}`;
+      status.dataset.error = "true";
+      const editable = error.message.startsWith("Enter up to 100 domain names");
+      capture.disabled = encryptTimestamps.disabled = healthButton.disabled = !editable;
+      domains.disabled = saveExclusions.disabled = !editable;
+      clear.disabled = logs.children.length === 0;
+      return;
+    }
     status.textContent = `Unable to access management: ${error.message}`;
     status.dataset.error = "true";
     pageCount.textContent = "Unavailable";
@@ -113,6 +136,10 @@ encryptTimestamps.addEventListener("change", () => request({
 clear.addEventListener("click", () => request({ type: "clear-logs" }));
 refresh.addEventListener("click", () => request({ type: "get-state" }));
 healthButton.addEventListener("click", () => request({ type: "health-check" }));
+domains.addEventListener("input", () => { rulesDirty = true; });
+saveExclusions.addEventListener("click", () => request({
+  type: "set-exclusions", domains: domains.value.split(/\r?\n/).map((domain) => domain.trim()).filter(Boolean)
+}));
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes.management) return;
   if (busy) refreshPending = true;

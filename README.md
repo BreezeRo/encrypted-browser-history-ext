@@ -20,7 +20,7 @@ A Windows/Edge extension sends each top-level navigation to a local native host 
    ```
 
    This writes a launcher and host manifest in `%LOCALAPPDATA%\EdgeHistoryPQArchive` and registers the manifest under the current user's `HKCU\Software\Microsoft\Edge\NativeMessagingHosts` registry key. Run it again if the extension ID or project/Node path changes. The launcher paths cannot contain `%`, quotes, or newlines.
-5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon to open the encrypted-bookmarks popup; select **Open Management** for settings and diagnostics (also available through extension options). An `!` badge indicates an archiver or management-storage failure; an `OFF` badge indicates paused history capture. The `activeTab` permission grants temporary access to the page you explicitly choose to bookmark.
+5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon for bookmarks and window snapshots; select **Manage** for settings and diagnostics (also available through extension options). An `!` badge indicates an archiver or management-storage failure; an `OFF` badge indicates paused history capture. `tabs` permits explicit window snapshots to include tab titles and URLs; `contextMenus` and `scripting` permit selection-triggered clips and rechecking the selected frame using `activeTab`. The extension has no browser decryption permission.
 
 Keep Edge history wipe-on-close enabled and sync disabled. The extension records future top-level navigation commits and History API updates for single-page apps; it does not import existing history. History API events use the `history_state` transition type and can include repeat visits to the same URL. Subframes and fragment-only changes that do not produce a History API update are excluded. InPrivate access is disabled by the manifest, so Edge excludes InPrivate navigation events. Capture uses the navigation event directly, without requiring the tab to remain available for inspection. URLs (including query strings, fragments, and potentially sensitive parameters), visit times, and transition types are included. Browser restrictions can prevent observation of some pages.
 
@@ -34,9 +34,9 @@ The extension does **not** disable, encrypt, or delete Edge's own history. Leavi
 
 Management includes an enable/pause capture setting, reliability warnings, and the latest 100 diagnostic entries. Capture is enabled by default; pausing affects new visits, not requests already sent to the native host. Missed visits are not recovered when capture resumes.
 
-The Stored pages counter increments only after the native host confirms a successful append, including repeat visits. It persists locally and updates on the management page without scanning the archive. Tracking starts at zero when this feature is first installed; older archive records are excluded. Opening or refreshing management asks the native host to check filesystem metadata: confirmed absence resets the count. A recreated or replaced file gets a new identity, so subsequent confirmations count against that file, starting at one. Host connection failures, permission errors, and invalid status responses do not reset the count; the page displays the failed check while keeping saved settings and diagnostics accessible. Truncation of the same file is not detected by this metadata check.
+The history counter increments only after the native host confirms a successful append, including repeat visits. It persists locally and updates on the management page without scanning the archive. Tracking starts at zero when this feature is first installed; older records are excluded. Opening or refreshing management checks filesystem metadata: confirmed absence or replacement of tracked segments resets the count; normal rotation does not. Host connection failures, permission errors, and invalid status responses do not reset it. Truncation of the same file is not detected by this metadata check.
 
-When an acknowledgment reports a different file identity, the collector rechecks the current archive before adopting it. A delayed acknowledgment for an older or missing file produces a warning rather than reverting the current identity or incrementing its count.
+Counts span retained segments. When an acknowledgment reports a different file identity, the collector rechecks the archive set before adopting it. A delayed acknowledgment for a retained earlier segment is counted without reverting the active path; one for a removed or replaced segment produces a warning instead. Normal rotation preserves totals; missing/replaced tracked segments reset them.
 
 Clearing logs or pausing capture does not reset the count unless the archive is also confirmed missing. Clearing extension data resets it without deleting the archive. Interrupted confirmations or local storage failures can cause undercounting; this is not an authoritative archive total.
 
@@ -46,7 +46,7 @@ Management shows history and bookmark totals separately, with compact capture/ti
 
 Reload the extension after updating. The installed launcher uses this project's native host directly, so no re-registration is needed when its path is unchanged. Timestamp-encrypted visits use the distinct `visit-private-timestamps` message type: older hosts reject it rather than silently writing visible timestamps. Use the updated reader for archives containing these records.
 
-Only the capture/timestamp settings, separate history/bookmark counts, last reported archive paths/file identities, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
+Only the capture/timestamp settings, plaintext domain exclusion rules, separate history/bookmark counts, reported archive paths/segment identities, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
 
 Diagnostics distinguish unregistered/forbidden native hosts, startup failures, missing or invalid public keys, missing crypto support, permission denial, full disks, busy locks, and incomplete archives. Unknown or older-host failures retain a generic description; raw native error text is never persisted by the extension.
 
@@ -66,7 +66,7 @@ This is a **save-only** popup: it does not list/decrypt saved bookmarks or creat
 
 The bookmark counter persists locally and increments only after confirmed appends. It starts at zero when introduced, excludes older records, and never scans the archive. Opening the popup or refreshing Management checks bookmark file metadata: confirmed absence or replacement resets only the bookmark count. Connection/permission errors preserve it and show a failed check. Delayed confirmations for older files do not revert the current count. Pausing, changing settings, and clearing logs preserve both counters.
 
-If an append is confirmed but its file/count cannot be verified or persisted, the popup reports that explicitly and disables another save in that session to avoid duplicate retries. A counter is not an authoritative record total; clearing extension data, missed acknowledgments, and same-file truncation have the same limitations as the history counter.
+If an append is confirmed but its file/count cannot be verified or persisted, the popup reports that explicitly and disables another save in that session to avoid duplicate retries. A counter is not an authoritative record total; clearing extension data, missed acknowledgments, and same-file truncation have the same limitations as the history counter. Session and clip confirmations report only that an append was flushed; they do not prove the archive remains present afterward.
 
 Read saved bookmarks from an external terminal:
 
@@ -76,9 +76,48 @@ node .\native\cli.js read-bookmarks
 
 Enter the same key-file passphrase interactively. Decrypted bookmarks are printed as JSON Lines; output redirection creates a plaintext copy. Back up the bookmarks file alongside the history archive and both key files. Close Edge before reading either archive. A timeout means a bookmark may already have been written; the popup does not retry automatically or allow another save after an uncertain timeout in that popup session.
 
+## Tab-session snapshots
+
+Select **Save window snapshot** in the popup to save eligible HTTP(S) tabs in that popup's window. The encrypted session contains the capture time and each tab's title, URL, tab-strip index, and pinned state. InPrivate and browser-internal tabs are skipped, with their number reported; no inaccessible-tab URL is saved. Snapshots work while history capture is paused and are not affected by history exclusions.
+
+Snapshots are point-in-time tab metadata, not saved page contents, browser session cookies, or guaranteed recovery of unsaved forms. Up to 200 eligible tabs can be saved per snapshot; titles are limited to 4096 UTF-8 bytes and the combined payload to below 512 KiB. Oversized snapshots fail rather than silently dropping eligible tabs. No restore/decryption UI is added in Edge.
+
+Read them externally with `node .\native\cli.js read-sessions`. If a save times out, it may already have been written; the popup disables another snapshot attempt in that session. An append confirmed while its diagnostics cannot be saved is also reported as uncertain.
+
+## Selected-text clips
+
+Select text on an HTTP(S) page and choose **Save encrypted clip** from its right-click menu. The encrypted clip contains the selected text, source URL, containing page URL, page title, and capture time. For HTTP(S) frames, the source is the frame URL. A fresh tab check and an explicit, one-shot frame script verify the page, frame, and selected text before saving. If a browser truncates the context-menu selection or denies access to a cross-origin frame, the selection changes, or the click is in an editable field, the clip is rejected rather than silently saving partial text. Clips work while history capture is paused and are not affected by history exclusions.
+
+Selected text is limited to 256 KiB in UTF-8, titles to 4096 UTF-8 bytes, and the combined payload to below 512 KiB. Clip successes/errors appear in Management diagnostics. A successful save may show an `OK` badge when history is active and no errors are logged; failures show `!`. A timeout does not cancel a possible append: inspect diagnostics before manually retrying. There are no automatic retries.
+
+Read clips externally with `node .\native\cli.js read-clips`. Neither selected text nor session tab data is persisted in extension storage.
+
+## History exclusions
+
+Expand **History exclusions** in Management and enter up to 100 domain names, one per line. A rule matches that hostname and its subdomains, not lookalike suffixes. Names are normalized to lowercase/punycode, and duplicate rules are removed. URLs, paths, ports, and wildcards are rejected.
+
+Exclusions affect future automatic navigation and History API capture only. Explicit bookmarks, snapshots, and clips still work. No excluded-visit log containing a URL is created. Rules themselves are stored in **plaintext local settings**, so they reveal the domains you excluded. Existing encrypted records and Edge's own history are unchanged.
+
+## Retained archive rotation
+
+Each record type has an independent 50 MiB rotation threshold and lock:
+
+| Records | First file | Subsequent segments | External reader |
+| --- | --- | --- | --- |
+| History | `archive.jsonl` | `archive.000001.jsonl`, ... | `read` |
+| Bookmarks | `bookmarks.jsonl` | `bookmarks.000001.jsonl`, ... | `read-bookmarks` |
+| Sessions | `sessions.jsonl` | `sessions.000001.jsonl`, ... | `read-sessions` |
+| Clips | `clips.jsonl` | `clips.000001.jsonl`, ... | `read-clips` |
+
+Before an append would exceed **50 × 1024 × 1024 bytes**, the host creates the next numbered file under the same record-type lock. A record fitting exactly at the threshold remains in the current file. Records are never split between files. Existing archives, including already-oversized files, are not renamed, rewritten, or removed.
+
+**All files are retained indefinitely. There is no automatic deletion, retention cleanup, or archive-delete action.** Disk use keeps growing; manage capacity and backups outside Edge. The only files removed by normal host operation are its temporary lock files.
+
+Readers process the original file and every numbered segment in numeric order, unlocking keys once. Close Edge before reading or backing up the complete set. Missing interior numbered segments stop readers and appends and fail the health check; loss of the newest segment cannot always be detected from filenames alone. Incomplete current tails cannot be bypassed by rotating. Metadata checks do not count raw records. Extension counters survive normal rotation, but detecting a removed/replaced tracked segment resets the corresponding local total; same-file truncation is still not detected. Segment names, sizes, number, and filesystem timestamps remain visible.
+
 ## Setup health check
 
-Select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, both history/bookmark archives, and their locks. It does not write a test visit/bookmark, create an archive, unlock private keys, or remove a lock. It examines file metadata and, for an existing archive, only its last byte to check for an incomplete record; it does not decrypt or count records.
+Expand **Setup checks** and select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, all four archive sets, and their locks. It does not write a record, create an archive, unlock private keys, or remove a lock. It examines file metadata and the last byte of each existing segment to check for an incomplete record; it does not decrypt or count records.
 
 The result is a point-in-time check, not a guarantee of disk capacity, future writes, correct browser privacy settings, or an entirely valid archive. A busy lock can belong to an active writer; do not remove it while hosts are running.
 
@@ -159,7 +198,7 @@ Fresh per-record keys do **not** provide forward secrecy against later compromis
 ## Reliability and security limits
 
 - Immediate sealing minimizes, but cannot eliminate, lost visits: Edge or Windows can terminate the extension or native process before an append completes. Failures are not queued or retried. Very long URLs are rejected. There is no guarantee that a final visit survives browser shutdown.
-- The host serializes concurrent writers using an exclusive lock and flushes each append to disk before reporting success. If a host is forcibly killed, `archive.lock` may remain. Close Edge, ensure all archiver native processes have exited, and remove that specific lock file before resuming. Never remove an active lock.
+- The host serializes writers per record type using an exclusive lock and flushes each append before reporting success. If a host is forcibly killed, the corresponding `archive.lock`, `bookmarks.lock`, `sessions.lock`, or `clips.lock` may remain. Close Edge, ensure all native hosts have exited, and remove only the specific stale lock before resuming. Never remove an active lock.
 - An incomplete last record stops both reading and subsequent appends. Preserve the archive and restore a valid backup or repair it deliberately before resuming. Make independent backups of the archive and keys.
 - Append-only describes normal host behavior, not enforced access control or tamper-evident logging. An attacker with filesystem access can delete, truncate, reorder, replace, or roll back entire records or key files without necessarily being detected. Records may be appended in a different order than their navigation timestamps.
 - This protects against offline access to a properly protected archive, not live compromise, malicious extensions, a compromised Node installation, or access to the reader while unlocked. Protect the public key and project files against replacement, and restrict Windows account and file access. JavaScript and OpenSSL can retain copies of secrets; buffer clearing is best effort, not guaranteed zeroization.

@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { generateKeys, unlockPrivate, seal, open } = require("../native/crypto");
-const { appendVisit, archiveStatus, paths } = require("../native/archive");
+const { appendVisit, archiveStatus, paths, ROTATION_BYTES, validateCapture } = require("../native/archive");
 
 const passphrase = Buffer.from("a test passphrase with sufficient length");
 const visit = {
@@ -145,7 +145,7 @@ test("native status reports absence without creating an archive and distinguishe
   const root = tempDirectory(t);
   const dir = path.join(root, "EdgeHistoryPQArchive");
   const missing = await nativeMessage(root, { type: "archive-status" });
-  assert.deepEqual(missing, { ok: true, archivePath: paths(dir).archive, archiveExists: false, archiveId: null });
+  assert.deepEqual(missing, { ok: true, archivePath: paths(dir).archive, archiveExists: false, archiveId: null, archiveIds: [], archiveGap: false });
   assert.equal(fs.existsSync(dir), false);
   fs.mkdirSync(dir);
   fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
@@ -349,4 +349,167 @@ test("rejects malformed visits and refuses to append after an incomplete record"
   await assert.rejects(appendVisit(dir, { type: "visit", visit }), /incomplete last record/);
   assert.equal(fs.readFileSync(paths(dir).archive, "utf8"), "incomplete");
   assert.equal(fs.existsSync(paths(dir).lock), false);
+});
+
+test("50 MiB rotation allows an exact-boundary append, preserves the old file, and serializes concurrent new-segment writers", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  const lineBytes = Buffer.byteLength(JSON.stringify(seal(visit, keys.publicKeys, true)) + "\n");
+  const size = ROTATION_BYTES - lineBytes;
+  const fd = fs.openSync(paths(dir).archive, "wx");
+  try {
+    fs.ftruncateSync(fd, size);
+    fs.writeSync(fd, Buffer.from("\n"), 0, 1, size - 1);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const exact = await appendVisit(dir, { type: "visit-private-timestamps", visit });
+  assert.equal(exact.archivePath, paths(dir).archive);
+  assert.equal(fs.statSync(paths(dir).archive).size, 50 * 1024 * 1024);
+  const before = fs.statSync(paths(dir).archive, { bigint: true });
+  const next = await Promise.all([0, 1].map((index) =>
+    nativeMessage(root, { type: "visit-private-timestamps", visit: { ...visit, url: `https://example.test/rotated/${index}` } })));
+  assert.ok(next.every((result) => result.ok), JSON.stringify(next));
+  const rotated = path.join(dir, "archive.000001.jsonl");
+  assert.ok(next.every((result) => result.archivePath === rotated));
+  assert.equal(next.filter((result) => result.archiveCreated).length, 1);
+  assert.equal(fs.statSync(paths(dir).archive, { bigint: true }).mtimeNs, before.mtimeNs);
+  assert.equal(fs.statSync(paths(dir).archive).size, ROTATION_BYTES);
+  const records = fs.readFileSync(rotated, "utf8").trimEnd().split("\n").map((line) => open(JSON.parse(line), privateKeys));
+  assert.deepEqual(records.map((record) => record.url).sort(), ["https://example.test/rotated/0", "https://example.test/rotated/1"]);
+  assert.ok(fs.statSync(rotated).size < ROTATION_BYTES);
+  assert.deepEqual(archiveStatus(dir).archiveIds, [exact.archiveId, next[0].archiveId]);
+  assert.equal(fs.existsSync(paths(dir).lock), false);
+});
+
+test("native sessions and clips seal their complete payloads and readers include every retained segment", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  const payloads = {
+    session: { timestamp: visit.timestamp, tabs: [{ url: visit.url, title: "Secret session title", index: 2, pinned: true }] },
+    clip: { timestamp: visit.timestamp, url: "https://frame.test/", pageUrl: visit.url, title: "Secret clip title", text: "Secret selected text" }
+  };
+  for (const kind of ["session", "clip"]) {
+    const result = await nativeMessage(root, { type: `${kind}-private-timestamps`, [kind]: payloads[kind] });
+    assert.equal(result.ok, true);
+    const serialized = fs.readFileSync(result.archivePath, "utf8");
+    assert.ok(!serialized.includes("Secret"));
+    assert.ok(!serialized.includes(visit.url));
+    assert.ok(!serialized.includes(visit.timestamp));
+    assert.equal(JSON.parse(serialized).timestamp, null);
+    const second = { ...payloads[kind], timestamp: "2026-12-24T13:06:00.000Z" };
+    fs.writeFileSync(path.join(dir, `${kind}s.000001.jsonl`), JSON.stringify(seal({ kind, ...second }, keys.publicKeys, true)) + "\n");
+    const read = await readCommand(root, `read-${kind}s`);
+    assert.equal(read.code, 0, read.errors.toString());
+    const records = read.output.toString().trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.equal(records.length, 2);
+    assert.deepEqual(records.map(({ archiveTimestamp, ...payload }) => payload), [{ kind, ...payloads[kind] }, { kind, ...second }]);
+  }
+  assert.equal(fs.existsSync(paths(dir).archive), false);
+  assert.equal(fs.existsSync(paths(dir).bookmarks), false);
+});
+
+test("native capture limits accept 200 tabs and 256 KiB of UTF-8 text and reject oversized or invalid payloads", () => {
+  const session = { timestamp: visit.timestamp, tabs: Array.from({ length: 200 }, (_, index) => ({ url: visit.url, title: "Title", index, pinned: false })) };
+  assert.equal(validateCapture({ type: "session", session }, "session").tabs.length, 200);
+  assert.throws(() => validateCapture({ type: "session", session: { ...session, tabs: [...session.tabs, session.tabs[0]] } }, "session"),
+    (error) => error.code === "sessionInvalid");
+  const clip = { timestamp: visit.timestamp, url: visit.url, pageUrl: visit.url, title: "Title", text: "😀".repeat(65536) };
+  assert.equal(Buffer.byteLength(validateCapture({ type: "clip", clip }, "clip").text), 256 * 1024);
+  for (const value of [{ ...clip, text: clip.text + "a" }, { ...clip, text: " " }, { ...clip, url: "file:///private" }]) {
+    assert.throws(() => validateCapture({ type: "clip", clip: value }, "clip"), (error) => error.code === "clipInvalid");
+  }
+  assert.throws(() => validateCapture({ type: "session", session: { ...session, tabs: [{ ...session.tabs[0], title: "a".repeat(4097) }] } }, "session"));
+  assert.throws(() => validateCapture({ type: "session", session: { ...session, tabs: [{ ...session.tabs[0], url: "https://example.test/" + "a".repeat(250000) }, { ...session.tabs[1], url: "https://example.test/" + "a".repeat(250000) }, { ...session.tabs[2], url: "https://example.test/" + "a".repeat(250000) }] } }, "session"),
+    (error) => error.code === "sessionInvalid");
+});
+
+test("missing segments stop append/read/health operations without deleting or changing retained files", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  const retained = path.join(dir, "archive.000001.jsonl");
+  const contents = JSON.stringify(seal(visit, keys.publicKeys)) + "\n";
+  fs.writeFileSync(retained, contents);
+  assert.equal(archiveStatus(dir).archiveGap, true);
+  const write = await nativeMessage(root, { type: "visit", visit });
+  assert.equal(write.errorCode, "archiveSegmentMissing");
+  const health = await nativeMessage(root, { type: "health-check" });
+  assert.equal(health.checks.find((check) => check.id === "archive").errorCode, "archiveSegmentMissing");
+  assert.equal((await readCommand(root, "read")).code, 1);
+  assert.equal(fs.readFileSync(retained, "utf8"), contents);
+  assert.equal(fs.existsSync(paths(dir).archive), false);
+  assert.equal(fs.existsSync(paths(dir).lock), false);
+});
+
+test("incomplete full tails are not bypassed by rotation", { timeout: 15000 }, async (t) => {
+  const dir = tempDirectory(t);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  const fd = fs.openSync(paths(dir).archive, "wx");
+  try {
+    fs.ftruncateSync(fd, ROTATION_BYTES);
+    fs.writeSync(fd, Buffer.from("x"), 0, 1, ROTATION_BYTES - 1);
+  } finally {
+    fs.closeSync(fd);
+  }
+  await assert.rejects(appendVisit(dir, { type: "visit", visit }), (error) => error.code === "archiveIncomplete");
+  assert.equal(fs.existsSync(path.join(dir, "archive.000001.jsonl")), false);
+  assert.equal(fs.statSync(paths(dir).archive).size, ROTATION_BYTES);
+});
+
+test("all four archive kinds rotate at the configured threshold", { timeout: 30000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  const messages = [
+    { type: "visit", visit },
+    { type: "bookmark", bookmark: { timestamp: visit.timestamp, url: visit.url, title: "Title" } },
+    { type: "session", session: { timestamp: visit.timestamp, tabs: [{ url: visit.url, title: "Title", index: 0, pinned: false }] } },
+    { type: "clip", clip: { timestamp: visit.timestamp, url: visit.url, pageUrl: visit.url, title: "Title", text: "Text" } }
+  ];
+  for (const [index, name] of ["archive", "bookmarks", "sessions", "clips"].entries()) {
+    const original = path.join(dir, `${name}.jsonl`);
+    const fd = fs.openSync(original, "wx");
+    try {
+      fs.ftruncateSync(fd, ROTATION_BYTES);
+      fs.writeSync(fd, Buffer.from("\n"), 0, 1, ROTATION_BYTES - 1);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const response = await nativeMessage(root, messages[index]);
+    assert.equal(response.ok, true, JSON.stringify(response));
+    assert.equal(response.archivePath, path.join(dir, `${name}.000001.jsonl`));
+    assert.equal(response.archiveCreated, true);
+    assert.equal(fs.statSync(original).size, ROTATION_BYTES);
+    const payload = open(JSON.parse(fs.readFileSync(response.archivePath, "utf8")), privateKeys);
+    assert.equal(payload.kind, index === 0 ? undefined : ["", "bookmark", "session", "clip"][index]);
+  }
+});
+
+test("readers include rotated history and bookmark records in order", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  for (const [name, command, payload] of [
+    ["archive", "read", visit],
+    ["bookmarks", "read-bookmarks", { kind: "bookmark", timestamp: visit.timestamp, url: visit.url, title: "Title" }]
+  ]) {
+    for (const [suffix, timestamp] of [["", "2026-01-01T00:00:00.000Z"], [".000001", "2026-02-01T00:00:00.000Z"]]) {
+      fs.writeFileSync(path.join(dir, `${name}${suffix}.jsonl`), JSON.stringify(seal({ ...payload, timestamp }, keys.publicKeys)) + "\n");
+    }
+    const result = await readCommand(root, command);
+    assert.equal(result.code, 0, result.errors.toString());
+    const records = result.output.toString().trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(records.map((record) => record.timestamp), ["2026-01-01T00:00:00.000Z", "2026-02-01T00:00:00.000Z"]);
+  }
 });

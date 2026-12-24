@@ -3,6 +3,10 @@
 const MESSAGES = {
   visitInvalid: "The native host rejected an invalid visit.",
   bookmarkInvalid: "The native host rejected an invalid bookmark. Use an HTTP(S) URL and a title of at most 4096 UTF-8 bytes.",
+  sessionInvalid: "The native host rejected an invalid session. Save 1-200 ordered HTTP(S) tabs with titles of at most 4096 UTF-8 bytes.",
+  clipInvalid: "The native host rejected an invalid clip. Use HTTP(S) sources and selected text of at most 256 KiB.",
+  archiveSegmentMissing: "An archive segment is missing or incorrectly numbered. Restore the complete set outside Edge.",
+  archiveRotationLimit: "The archive segment numbering limit was reached. Preserve the archives and configure a new installation outside Edge.",
   publicKeysMissing: "Public keys are missing. Run key initialization outside Edge.",
   publicKeysInvalid: "Public keys are invalid. Restore the correct public key file.",
   cryptoUnavailable: "Required X25519, ML-KEM-768, or AES-256-GCM support is unavailable.",

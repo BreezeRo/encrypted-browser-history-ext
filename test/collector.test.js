@@ -10,11 +10,17 @@ function collector({
   fail = false, stored = {}, storageFails = false, response, nativeError, statusResponse, statusError,
   deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError,
   bookmarkStatusResponse, bookmarkStatusError, deferBookmarkStatus = false,
+  tabs = [], queryError,
+  frameResult = [{ frameId: 0, result: { url: "https://example.test/", text: "Selected" } }], frameError,
   tab = { id: 1, url: "https://example.test/", title: "Example page", incognito: false }, tabError
 } = {}) {
   let handler;
   let historyHandler;
   let managementHandler;
+  let clipHandler;
+  let installedHandler;
+  let queriedWindow;
+  const menus = [];
   const messages = [];
   const statusMessages = [];
   const bookmarkStatusCallbacks = [];
@@ -37,6 +43,11 @@ function collector({
       onHistoryStateUpdated: { addListener(fn) { historyHandler = fn; } }
     },
     tabs: {
+      async query(query) {
+        queriedWindow = query.windowId;
+        if (queryError) throw new Error(queryError);
+        return tabs;
+      },
       get(_id, callback) {
         if (tabError) chrome.runtime.lastError = { message: tabError };
         callback(tabError ? undefined : tab);
@@ -47,6 +58,7 @@ function collector({
       id: "test-extension",
       getURL(file) { return `chrome-extension://test-extension/${file}`; },
       onMessage: { addListener(fn) { managementHandler = fn; } },
+      onInstalled: { addListener(fn) { installedHandler = fn; } },
       sendNativeMessage(host, message, callback) {
         if (message.type === "bookmark-status") {
           if (deferBookmarkStatus) {
@@ -99,12 +111,24 @@ function collector({
     action: {
       setBadgeText(value) { badges.push(value.text); },
       setTitle() {}
+    },
+    contextMenus: {
+      create(options, callback) { menus.push(options); callback(); },
+      onClicked: { addListener(fn) { clipHandler = fn; } }
+    },
+    scripting: {
+      async executeScript() {
+        if (frameError) throw new Error(frameError);
+        return frameResult;
+      }
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension", "collector.js"), "utf8"), {
     chrome,
     console: { error() {}, warn() {} },
     Date,
+    URL,
+    TextEncoder,
     setTimeout: fakeTimers ? (callback, ms) => {
       const timer = { callback, ms, active: true };
       timers.push(timer);
@@ -117,7 +141,8 @@ function collector({
     url: chrome.runtime.getURL(page)
   }, resolve));
   return {
-    handler, historyHandler, messages, statusMessages, badges, stored, request, timers,
+    handler, historyHandler, clipHandler, installedHandler, menus, messages, statusMessages, badges, stored, request, timers,
+    queriedWindow: () => queriedWindow,
     replyVisit: (index, value) => visitCallbacks[index](value),
     replyStatus: (index, value) => statusCallbacks[index](value),
     replyBookmarkStatus: (index, value) => bookmarkStatusCallbacks[index](value),
@@ -684,4 +709,206 @@ test("unconfirmed or unpersisted bookmark appends do not increment counts or enc
   assert.match(result.error, /bookmark was appended/);
   assert.equal(stored.management.storedBookmarkCount, 5);
   assert.equal(instance.messages.length, 1);
+});
+
+test("domain exclusions normalize, persist, and skip history including subdomains but not lookalike domains or manual saves", async () => {
+  const instance = collector();
+  const settings = await instance.request({ type: "set-exclusions", domains: [" EXAMPLE.test. ", "example.test", "bücher.example"] });
+  assert.deepEqual(Array.from(settings.exclusionDomains), ["example.test", "xn--bcher-kva.example"]);
+  const restarted = collector({ stored: instance.stored });
+  for (const url of ["https://example.test/", "https://deep.sub.example.test/path", "https://EXAMPLE.test./", "https://bücher.example/"]) {
+    restarted.handler({ frameId: 0, timeStamp: 0, url, transitionType: "link" });
+    restarted.historyHandler({ frameId: 0, timeStamp: 0, url });
+  }
+  await new Promise(setImmediate);
+  assert.equal(restarted.messages.length, 0);
+  restarted.handler({ frameId: 0, timeStamp: 0, url: "https://example.test.evil.test/", transitionType: "link" });
+  await new Promise(setImmediate);
+  assert.equal(restarted.messages.length, 1);
+  assert.equal((await restarted.popupRequest({ type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Manual" })).ok, true);
+});
+
+test("invalid exclusion rules leave old settings intact and corrupt saved rules stop capture", async () => {
+  const instance = collector();
+  await instance.request({ type: "set-exclusions", domains: ["example.test"] });
+  for (const domains of [["https://example.test"], ["*.example.test"], ["example.test/path"], ["example.test:443"], ["a..test"], Array(101).fill("test"), null]) {
+    const result = await instance.request({ type: "set-exclusions", domains });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /domain names/);
+    assert.deepEqual(instance.stored.management.exclusionDomains, ["example.test"]);
+  }
+  const corrupt = collector({ stored: { management: { captureEnabled: true, exclusionDomains: ["https://secret.test"], logs: [] } } });
+  corrupt.handler({ frameId: 0, timeStamp: 0, url: "https://example.test/", transitionType: "link" });
+  await new Promise(setImmediate);
+  assert.equal(corrupt.messages.length, 0);
+  assert.equal((await corrupt.request({ type: "get-state" })).ok, false);
+});
+
+test("window snapshots preserve tab order and pinning, skip ineligible tabs, and ignore history exclusions and pause", async () => {
+  const instance = collector({ tabs: [
+    { url: "https://example.test/two", title: "Private title two", index: 3, pinned: false, incognito: false },
+    { url: "edge://settings/", index: 0, incognito: false },
+    { url: "https://inprivate.test/", title: "Excluded private tab", index: 1, incognito: true },
+    { url: "https://example.test/one", title: "Private title one", index: 2, pinned: true, incognito: false }
+  ] });
+  await instance.request({ type: "set-enabled", enabled: false });
+  await instance.request({ type: "set-exclusions", domains: ["example.test"] });
+  const response = await instance.popupRequest({ type: "save-session", windowId: 9 });
+  assert.equal(response.ok, true);
+  assert.equal(response.tabCount, 2);
+  assert.equal(response.skippedTabCount, 2);
+  assert.equal(instance.queriedWindow(), 9);
+  const message = instance.messages[0].message;
+  assert.equal(message.type, "session-private-timestamps");
+  assert.deepEqual(Array.from(message.session.tabs, (tab) => tab.index), [2, 3]);
+  assert.equal(message.session.tabs[0].pinned, true);
+  assert.equal(instance.stored.management.storedPageCount, 0);
+  assert.equal(instance.stored.management.storedBookmarkCount, 0);
+  assert.ok(!JSON.stringify(instance.stored).includes("Private title"));
+  assert.ok(!JSON.stringify(instance.stored).includes("inprivate.test"));
+  assert.ok(instance.stored.management.logs.some((entry) => entry.code === "sessionSaved"));
+});
+
+test("session query failures, empty windows, excessive tab counts, and timeouts never claim a save or retry", async () => {
+  for (const options of [
+    { queryError: "Window unavailable" }, {},
+    { tabs: Array.from({ length: 201 }, (_, index) => ({ url: "https://example.test/", index, incognito: false })) }
+  ]) {
+    const instance = collector(options);
+    const response = await instance.popupRequest({ type: "save-session", windowId: 9 });
+    assert.equal(response.ok, false);
+    assert.equal(instance.messages.length, 0);
+  }
+  const instance = collector({ tabs: [{ url: "https://example.test/", title: "Title", index: 0, incognito: false }], deferVisits: true, fakeTimers: true });
+  const pending = instance.popupRequest({ type: "save-session", windowId: 9 });
+  await new Promise(setImmediate);
+  instance.expireTimers();
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.uncertain, true);
+  instance.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\sessions.jsonl", archiveId: "1:9:10", archiveCreated: true });
+  await new Promise(setImmediate);
+  assert.equal(instance.messages.length, 1);
+  assert.ok(!instance.stored.management.logs.some((entry) => entry.code === "sessionSaved"));
+});
+
+test("selected-text menu saves encrypted frame clips while paused and excluded without persisting text or URLs", async () => {
+  const instance = collector({ frameResult: [{ frameId: 2, result: { url: "https://frame.test/selected", text: "  Private selected text  " } }] });
+  instance.installedHandler();
+  assert.equal(instance.menus[0].contexts[0], "selection");
+  await instance.request({ type: "set-enabled", enabled: false });
+  await instance.request({ type: "set-exclusions", domains: ["example.test"] });
+  instance.clipHandler({
+    menuItemId: "save-encrypted-clip", selectionText: "  Private selected text  ",
+    pageUrl: "https://example.test/", frameUrl: "https://frame.test/selected", frameId: 2
+  }, { id: 1, incognito: false });
+  await new Promise(setImmediate);
+  const message = instance.messages[0].message;
+  assert.equal(message.type, "clip-private-timestamps");
+  assert.equal(message.clip.text, "  Private selected text  ");
+  assert.equal(message.clip.url, "https://frame.test/selected");
+  assert.equal(message.clip.pageUrl, "https://example.test/");
+  assert.ok(instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+  assert.ok(!JSON.stringify(instance.stored).includes("Private selected text"));
+  assert.ok(!JSON.stringify(instance.stored).includes("frame.test"));
+});
+
+test("clip capture rejects empty, oversized, private, changed, and non-HTTP selections and reports uncertain timeouts", async () => {
+  const base = { menuItemId: "save-encrypted-clip", selectionText: "Selected", pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 };
+  for (const [info, tab, options] of [
+    [{ ...base, selectionText: " " }, { id: 1 }],
+    [{ ...base, selectionText: "a".repeat(256 * 1024 + 1) }, { id: 1 }],
+    [base, { id: 1, incognito: true }],
+    [{ ...base, editable: true }, { id: 1 }],
+    [{ ...base, pageUrl: "https://changed.test/" }, { id: 1 }],
+    [{ ...base, frameUrl: "javascript:alert(1)" }, { id: 1 }],
+    [{ ...base, frameId: 2, frameUrl: "https://frame.test/" }, { id: 1 }],
+    [base, { id: 1 }, { frameResult: [{ frameId: 0, result: { url: "https://example.test/", text: "Selected but longer" } }] }],
+    [base, { id: 1 }, { frameError: "Cannot access contents of the page" }]
+  ]) {
+    const instance = collector(options);
+    instance.clipHandler(info, tab);
+    await new Promise(setImmediate);
+    assert.equal(instance.messages.length, 0);
+    assert.equal(instance.badges.at(-1), "!");
+    assert.ok(!instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+  }
+  const instance = collector({ deferVisits: true, fakeTimers: true });
+  instance.clipHandler(base, { id: 1 });
+  await new Promise(setImmediate);
+  instance.expireTimers();
+  await new Promise(setImmediate);
+  instance.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:9:10", archiveCreated: true });
+  await new Promise(setImmediate);
+  assert.equal(instance.messages.length, 1);
+  assert.ok(instance.stored.management.logs.some((entry) => entry.code === "nativeTimeout"));
+  assert.ok(!instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+});
+
+test("rotation retains counts across status refresh and delayed acknowledgments without reverting the active path", async () => {
+  const stored = { management: { captureEnabled: true, storedPageCount: 7, archiveId: "1:2:3", logs: [] } };
+  const instance = collector({ stored, deferVisits: true, statusResponse: {
+    ok: true, archiveExists: true, archivePath: "C:\\Archives\\archive.000001.jsonl",
+    archiveId: "1:4:5", archiveIds: ["1:2:3", "1:4:5"], archiveGap: false
+  } });
+  assert.equal((await instance.request({ type: "get-state" })).storedPageCount, 7);
+  const event = { frameId: 0, timeStamp: 0, url: "https://example.test/", transitionType: "link" };
+  instance.handler(event);
+  instance.handler(event);
+  await new Promise(setImmediate);
+  instance.replyVisit(1, { ok: true, archivePath: "C:\\Archives\\archive.000001.jsonl", archiveId: "1:4:5", archiveCreated: true });
+  await new Promise(setImmediate);
+  instance.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\archive.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedPageCount, 9);
+  assert.equal(stored.management.archivePath, "C:\\Archives\\archive.000001.jsonl");
+  assert.equal(stored.management.archiveId, "1:4:5");
+  assert.deepEqual(stored.management.archiveIds, ["1:2:3", "1:4:5"]);
+});
+
+test("replaced retained segments reset bookmark totals and missing-segment checks remain visible", async () => {
+  const stored = { management: {
+    captureEnabled: true, storedBookmarkCount: 8, bookmarksId: "1:6:7", bookmarksIds: ["1:2:3", "1:6:7"], logs: []
+  } };
+  const instance = collector({ stored, bookmarkStatusResponse: {
+    ok: true, archiveExists: true, archivePath: "C:\\Archives\\bookmarks.000001.jsonl",
+    archiveId: "1:6:7", archiveIds: ["1:4:5", "1:6:7"], archiveGap: true
+  } });
+  const result = await instance.popupRequest({ type: "get-popup-state" });
+  assert.equal(result.storedBookmarkCount, 0);
+  assert.equal(result.bookmarksCheck.ok, false);
+  assert.ok(stored.management.logs.some((entry) => entry.code === "archiveSegmentMissing"));
+});
+
+test("bookmark counts survive normal rotation and a delayed confirmation for a retained older segment", async () => {
+  const stored = { management: { captureEnabled: true, storedBookmarkCount: 5, bookmarksId: "1:6:7", logs: [] } };
+  const instance = collector({ stored, deferVisits: true, bookmarkStatusResponse: {
+    ok: true, archiveExists: true, archivePath: "C:\\Archives\\bookmarks.000001.jsonl",
+    archiveId: "1:8:9", archiveIds: ["1:6:7", "1:8:9"], archiveGap: false
+  } });
+  const request = { type: "save-bookmark", tabId: 1, url: "https://example.test/", title: "Title" };
+  const older = instance.popupRequest(request);
+  const newer = instance.popupRequest(request);
+  await new Promise(setImmediate);
+  instance.replyVisit(1, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.000001.jsonl", archiveId: "1:8:9", archiveCreated: true });
+  assert.equal((await newer).storedBookmarkCount, 6);
+  instance.replyVisit(0, { ok: true, bookmarksPath: "C:\\Archives\\bookmarks.jsonl", archiveId: "1:6:7", archiveCreated: false });
+  assert.equal((await older).storedBookmarkCount, 7);
+  assert.equal(stored.management.bookmarksPath, "C:\\Archives\\bookmarks.000001.jsonl");
+  assert.deepEqual(stored.management.bookmarksIds, ["1:6:7", "1:8:9"]);
+});
+
+test("manual capture honors visible timestamp settings and rejects malformed native confirmations", async () => {
+  const tabs = [{ url: "https://example.test/", title: "Title", index: 0, incognito: false }];
+  const instance = collector({ tabs });
+  await instance.request({ type: "set-encrypt-timestamps", enabled: false });
+  assert.equal((await instance.popupRequest({ type: "save-session", windowId: 9 })).ok, true);
+  instance.clipHandler({ menuItemId: "save-encrypted-clip", selectionText: "Selected", pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 }, { id: 1 });
+  await new Promise(setImmediate);
+  assert.deepEqual(instance.messages.map(({ message }) => message.type), ["session", "clip"]);
+  const malformed = collector({ tabs, response: { ok: true } });
+  const result = await malformed.popupRequest({ type: "save-session", windowId: 9 });
+  assert.equal(result.ok, false);
+  assert.equal(result.uncertain, true);
+  assert.ok(!malformed.stored.management?.logs.some((entry) => entry.code === "sessionSaved"));
 });

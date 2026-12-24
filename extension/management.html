@@ -30,7 +30,8 @@
           <dt>History file</dt><dd id="archive-path">Not reported yet.</dd>
           <dt>Bookmarks file</dt><dd id="bookmarks-path">Not reported yet.</dd>
         </dl>
-        <p>Counts are tracked locally without scanning either file. Repeat saves count separately. Missing or replaced files reset their count; failed checks do not.</p>
+        <p>Counts span retained segments without scanning records. Repeat saves count separately. Missing or replaced segments reset their count; failed checks do not.</p>
+        <p>Every archive rotates before an append would exceed 50 MiB. All segments are retained; there are no deletion controls. Existing oversized files are preserved.</p>
         <p>Clearing extension data resets both counters, not the archives. Interrupted confirmations can cause undercounting.</p>
       </details>
     </section>
@@ -44,6 +45,14 @@
         <label class="toggle"><input id="encrypt-timestamps" type="checkbox" disabled> Encrypt archive timestamps</label>
         <p class="muted">On by default. Titles, URLs, and visit times are always encrypted.</p>
       </div>
+      <details>
+        <summary>History exclusions</summary>
+        <p>Skip these domains and their subdomains for automatic history only. Bookmarks, snapshots, and clips remain available.</p>
+        <label for="exclusion-domains">Domains (one per line)</label>
+        <textarea id="exclusion-domains" rows="4" placeholder="example.com" spellcheck="false" disabled></textarea>
+        <p class="muted">Domain names are stored locally in plaintext settings. Existing records are not changed.</p>
+        <button id="save-exclusions" type="button" disabled>Save exclusions</button>
+      </details>
       <p class="privacy">Keep browser history wipe-on-close enabled and sync off.</p>
     </section>
     <section aria-labelledby="logs-heading">

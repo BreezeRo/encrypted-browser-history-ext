@@ -4,6 +4,12 @@ archive.jsonl
 archive.lock
 bookmarks.jsonl
 bookmarks.lock
+archive.*.jsonl
+bookmarks.*.jsonl
+sessions*.jsonl
+sessions.lock
+clips*.jsonl
+clips.lock
 private-keys.json
 public-keys.json
 host.cmd
