@@ -32,6 +32,9 @@ const DIAGNOSTICS = {
   bookmarksMissing: { level: "warning", message: "The bookmarks archive is missing. The bookmark counter was reset." },
   bookmarksRecreated: { level: "warning", message: "The bookmarks archive was recreated or replaced. Its counter now tracks the current file." },
   bookmarkCountUnavailable: { level: "error", message: "The bookmark was appended, but its current archive or local count could not be verified. Open Management before retrying." },
+  clipsMissing: { level: "warning", message: "The clips archive is missing. The clip counter was reset." },
+  clipsRecreated: { level: "warning", message: "The clips archive was recreated or replaced. Its counter now tracks the current file." },
+  clipCountUnavailable: { level: "error", message: "The clip was appended, but its current archive or local count could not be verified. Open Management before retrying." },
   sessionInvalid: { level: "error", message: "Save 1-200 regular HTTP(S) tabs, with titles of at most 4096 UTF-8 bytes and a combined payload below 512 KiB." },
   sessionTabsUnavailable: { level: "error", message: "Could not inspect the selected window. No session was saved." },
   clipInvalid: { level: "error", message: "Select nonempty text of at most 256 KiB on a regular HTTP(S) page. The complete clip must fit below 512 KiB." },
@@ -47,7 +50,8 @@ const DIAGNOSTICS = {
 };
 const ARCHIVES = {
   history: { count: "storedPageCount", path: "archivePath", id: "archiveId", ids: "archiveIds", request: "archive-status", missing: "archiveMissing", recreated: "archiveRecreated" },
-  bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", ids: "bookmarksIds", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" }
+  bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", ids: "bookmarksIds", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" },
+  clips: { count: "storedClipCount", path: "clipsPath", id: "clipsId", ids: "clipsIds", request: "clip-status", missing: "clipsMissing", recreated: "clipsRecreated" }
 };
 let state;
 let updates = Promise.resolve();
@@ -172,6 +176,7 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       captureEnabled: true, encryptTimestamps: true,
       storedPageCount: 0, archivePath: null, archiveId: null, archiveIds: [],
       storedBookmarkCount: 0, bookmarksPath: null, bookmarksId: null, bookmarksIds: [],
+      storedClipCount: 0, clipsPath: null, clipsId: null, clipsIds: [],
       exclusionDomains: [], logs: []
     };
   } else {
@@ -182,6 +187,8 @@ const ready = chrome.storage.local.get("management").then((stored) => {
           (!Number.isSafeInteger(saved.storedPageCount) || saved.storedPageCount < 0)) ||
         (saved.storedBookmarkCount !== undefined &&
           (!Number.isSafeInteger(saved.storedBookmarkCount) || saved.storedBookmarkCount < 0)) ||
+        (saved.storedClipCount !== undefined &&
+          (!Number.isSafeInteger(saved.storedClipCount) || saved.storedClipCount < 0)) ||
         (saved.archivePath !== undefined && saved.archivePath !== null &&
           (typeof saved.archivePath !== "string" || !saved.archivePath || saved.archivePath.length > 32767)) ||
         (saved.archiveId !== undefined && saved.archiveId !== null &&
@@ -190,10 +197,16 @@ const ready = chrome.storage.local.get("management").then((stored) => {
           (typeof saved.bookmarksPath !== "string" || !saved.bookmarksPath || saved.bookmarksPath.length > 32767)) ||
         (saved.bookmarksId !== undefined && saved.bookmarksId !== null &&
           (typeof saved.bookmarksId !== "string" || !/^\d+:\d+:\d+$/.test(saved.bookmarksId))) ||
+        (saved.clipsPath !== undefined && saved.clipsPath !== null &&
+          (typeof saved.clipsPath !== "string" || !saved.clipsPath || saved.clipsPath.length > 32767)) ||
+        (saved.clipsId !== undefined && saved.clipsId !== null &&
+          (typeof saved.clipsId !== "string" || !/^\d+:\d+:\d+$/.test(saved.clipsId))) ||
         (saved.archiveIds !== undefined && (!validIds(saved.archiveIds) ||
           (saved.archiveIds.at(-1) ?? null) !== (saved.archiveId ?? null))) ||
         (saved.bookmarksIds !== undefined && (!validIds(saved.bookmarksIds) ||
           (saved.bookmarksIds.at(-1) ?? null) !== (saved.bookmarksId ?? null))) ||
+        (saved.clipsIds !== undefined && (!validIds(saved.clipsIds) ||
+          (saved.clipsIds.at(-1) ?? null) !== (saved.clipsId ?? null))) ||
         !Array.isArray(saved.logs) ||
         saved.logs.length > 100 || saved.logs.some((entry) =>
           !entry || typeof entry.code !== "string" || !Object.hasOwn(DIAGNOSTICS, entry.code) ||
@@ -212,6 +225,10 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       bookmarksPath: saved.bookmarksPath ?? null,
       bookmarksId: saved.bookmarksId ?? null,
       bookmarksIds: saved.bookmarksIds ?? (saved.bookmarksId ? [saved.bookmarksId] : []),
+      storedClipCount: saved.storedClipCount ?? 0,
+      clipsPath: saved.clipsPath ?? null,
+      clipsId: saved.clipsId ?? null,
+      clipsIds: saved.clipsIds ?? (saved.clipsId ? [saved.clipsId] : []),
       exclusionDomains: saved.exclusionDomains === undefined ? [] : normalizeDomains(saved.exclusionDomains),
       logs: saved.logs.map(({ timestamp, code }) => ({ timestamp, code }))
     };
@@ -437,6 +454,14 @@ async function saveClip(info, tab) {
   const response = await nativeRequest(message);
   if (response?.ok === false) throw new NativeRequestError(responseError(response));
   if (!validCaptureResponse("clip", response)) throw new NativeRequestError("invalidResponse");
+  let confirmed;
+  try {
+    confirmed = await recordConfirmation(response, "clips");
+  } catch (error) {
+    console.error("Clip count update failed:", error);
+    throw new NativeRequestError("clipCountUnavailable");
+  }
+  if (!confirmed) throw new NativeRequestError("clipCountUnavailable");
   await logCapture("clipSaved");
   if (state.captureEnabled && !state.logs.some((entry) => DIAGNOSTICS[entry.code].level === "error")) {
     chrome.action.setBadgeText({ text: "OK" });
@@ -530,6 +555,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     let archiveCheck = null;
     let bookmarksCheck = null;
+    let clipsCheck = null;
     let healthCheck = null;
     if (message?.type === "set-enabled" && typeof message.enabled === "boolean") {
       await changeState((current) => ({
@@ -562,6 +588,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     } else if (message?.type === "get-state") {
       archiveCheck = await checkArchive("history");
       bookmarksCheck = await checkArchive("bookmarks");
+      clipsCheck = await checkArchive("clips");
     } else if (message?.type === "health-check") {
       healthCheck = await runHealthCheck();
     } else {
@@ -574,10 +601,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       encryptTimestamps: state.encryptTimestamps,
       storedPageCount: state.storedPageCount,
       storedBookmarkCount: state.storedBookmarkCount,
+      storedClipCount: state.storedClipCount,
       archivePath: state.archivePath,
       archiveCheck,
       bookmarksPath: state.bookmarksPath,
       bookmarksCheck,
+      clipsPath: state.clipsPath,
+      clipsCheck,
       exclusionDomains: state.exclusionDomains,
       healthCheck,
       logs: state.logs.map((entry) => ({ ...entry, ...DIAGNOSTICS[entry.code] }))

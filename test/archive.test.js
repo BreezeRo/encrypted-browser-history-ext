@@ -395,8 +395,21 @@ test("native sessions and clips seal their complete payloads and readers include
     clip: { timestamp: visit.timestamp, url: "https://frame.test/", pageUrl: visit.url, title: "Secret clip title", text: "Secret selected text" }
   };
   for (const kind of ["session", "clip"]) {
+    if (kind === "clip") {
+      const missing = await nativeMessage(root, { type: "clip-status" });
+      assert.equal(missing.archiveExists, false);
+      assert.equal(missing.archiveId, null);
+      assert.equal(missing.archivePath, paths(dir).clips);
+      assert.equal(fs.existsSync(paths(dir).clips), false);
+    }
     const result = await nativeMessage(root, { type: `${kind}-private-timestamps`, [kind]: payloads[kind] });
     assert.equal(result.ok, true);
+    if (kind === "clip") {
+      const status = await nativeMessage(root, { type: "clip-status" });
+      assert.equal(status.archiveExists, true);
+      assert.equal(status.archiveId, result.archiveId);
+      assert.equal(status.archivePath, result.archivePath);
+    }
     const serialized = fs.readFileSync(result.archivePath, "utf8");
     assert.ok(!serialized.includes("Secret"));
     assert.ok(!serialized.includes(visit.url));

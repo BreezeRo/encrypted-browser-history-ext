@@ -130,8 +130,9 @@ function nativeHost(dir) {
       } catch {
         throw new Error("Invalid native message");
       }
-      if (message?.type === "archive-status" || message?.type === "bookmark-status") {
-        sendResponse({ ok: true, ...archiveStatus(dir, message.type === "bookmark-status" ? "bookmarks" : "history") });
+      if (message?.type === "archive-status" || message?.type === "bookmark-status" || message?.type === "clip-status") {
+        const kind = message.type === "clip-status" ? "clips" : message.type === "bookmark-status" ? "bookmarks" : "history";
+        sendResponse({ ok: true, ...archiveStatus(dir, kind) });
       } else if (message?.type === "health-check") {
         sendResponse({ ok: true, ...healthCheck(dir) });
       } else if (message?.type === "bookmark" || message?.type === "bookmark-private-timestamps") {

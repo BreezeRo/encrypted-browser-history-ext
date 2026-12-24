@@ -14,7 +14,7 @@ header .muted { margin: 0 0 4px; }
 section { border-top: 1px solid GrayText; padding: 20px 0; }
 .section-heading h2 { margin: 0; }
 .muted { color: GrayText; font-size: 0.9rem; }
-.counts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 12px; }
+.counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 16px; margin-bottom: 12px; }
 .counts output { display: block; font-size: 2rem; font-weight: 600; }
 .counts span { font-size: 0.9rem; }
 .setting + .setting { margin-top: 16px; }

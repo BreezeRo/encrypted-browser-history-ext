@@ -10,6 +10,7 @@ function collector({
   fail = false, stored = {}, storageFails = false, response, nativeError, statusResponse, statusError,
   deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError,
   bookmarkStatusResponse, bookmarkStatusError, deferBookmarkStatus = false,
+  clipStatusResponse, clipStatusError, deferClipStatus = false,
   tabs = [], queryError,
   frameResult = [{ frameId: 0, result: { url: "https://example.test/", text: "Selected" } }], frameError,
   tab = { id: 1, url: "https://example.test/", title: "Example page", incognito: false }, tabError
@@ -24,6 +25,7 @@ function collector({
   const messages = [];
   const statusMessages = [];
   const bookmarkStatusCallbacks = [];
+  const clipStatusCallbacks = [];
   const visitCallbacks = [];
   const statusCallbacks = [];
   const timers = [];
@@ -60,6 +62,18 @@ function collector({
       onMessage: { addListener(fn) { managementHandler = fn; } },
       onInstalled: { addListener(fn) { installedHandler = fn; } },
       sendNativeMessage(host, message, callback) {
+        if (message.type === "clip-status") {
+          if (deferClipStatus) {
+            clipStatusCallbacks.push(callback);
+            return;
+          }
+          if (clipStatusError) chrome.runtime.lastError = { message: clipStatusError };
+          callback(clipStatusResponse !== undefined ? clipStatusResponse : {
+            ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveExists: true, archiveId: "1:2:3"
+          });
+          delete chrome.runtime.lastError;
+          return;
+        }
         if (message.type === "bookmark-status") {
           if (deferBookmarkStatus) {
             bookmarkStatusCallbacks.push(callback);
@@ -146,6 +160,7 @@ function collector({
     replyVisit: (index, value) => visitCallbacks[index](value),
     replyStatus: (index, value) => statusCallbacks[index](value),
     replyBookmarkStatus: (index, value) => bookmarkStatusCallbacks[index](value),
+    replyClipStatus: (index, value) => clipStatusCallbacks[index](value),
     expireTimers: () => {
       for (const timer of timers) {
         if (timer.active) {
@@ -279,7 +294,7 @@ test("does not count failed, missing, malformed, or disconnected host confirmati
 });
 
 test("rejects corrupt counters and surfaces counter persistence failures", async () => {
-  for (const field of ["storedPageCount", "storedBookmarkCount"]) {
+  for (const field of ["storedPageCount", "storedBookmarkCount", "storedClipCount"]) {
     for (const count of [-1, 1.5, "2", null]) {
       const corrupted = collector({ stored: { management: { captureEnabled: true, [field]: count, logs: [] } } });
       assert.equal((await corrupted.request({ type: "get-state" })).ok, false);
@@ -808,9 +823,130 @@ test("selected-text menu saves encrypted frame clips while paused and excluded w
   assert.equal(message.clip.text, "  Private selected text  ");
   assert.equal(message.clip.url, "https://frame.test/selected");
   assert.equal(message.clip.pageUrl, "https://example.test/");
+  assert.equal(instance.stored.management.storedClipCount, 1);
   assert.ok(instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
   assert.ok(!JSON.stringify(instance.stored).includes("Private selected text"));
   assert.ok(!JSON.stringify(instance.stored).includes("frame.test"));
+});
+
+test("clip counts migrate from older state and persist across concurrent saves, restart, settings, and clearing logs", async () => {
+  const stored = { management: { captureEnabled: true, storedPageCount: 7, storedBookmarkCount: 4, logs: [] } };
+  const instance = collector({ stored, deferVisits: true });
+  const before = await instance.request({ type: "set-enabled", enabled: false });
+  assert.equal(before.storedClipCount, 0);
+  const info = { menuItemId: "save-encrypted-clip", selectionText: "Selected", pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 };
+  instance.clipHandler(info, { id: 1 });
+  instance.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  const confirmation = { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:2:3", archiveCreated: false };
+  instance.replyVisit(1, confirmation);
+  instance.replyVisit(0, confirmation);
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedClipCount, 2);
+  const restarted = collector({ stored });
+  assert.equal((await restarted.request({ type: "get-state" })).storedClipCount, 2);
+  await restarted.request({ type: "set-encrypt-timestamps", enabled: false });
+  const cleared = await restarted.request({ type: "clear-logs" });
+  assert.equal(cleared.storedClipCount, 2);
+  assert.equal(cleared.storedPageCount, 7);
+  assert.equal(cleared.storedBookmarkCount, 4);
+  assert.equal(cleared.clipsPath, confirmation.archivePath);
+  assert.ok(!JSON.stringify(stored).includes("Selected"));
+  assert.ok(!JSON.stringify(stored).includes("example.test"));
+});
+
+test("missing and replaced clip segments reset only clip counts; unavailable status preserves them", async () => {
+  for (const [status, error, expected, code] of [
+    [{ ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveExists: false, archiveId: null }, undefined, 0, "clipsMissing"],
+    [{ ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveExists: true, archiveId: "1:8:9" }, undefined, 0, "clipsRecreated"],
+    [{ ok: false, errorCode: "archivePermissionDenied" }, undefined, 5, null],
+    [{ ok: true, archiveExists: false }, undefined, 5, null],
+    [undefined, "Native host not available", 5, null]
+  ]) {
+    const stored = { management: {
+      captureEnabled: true, storedPageCount: 7, storedBookmarkCount: 4,
+      storedClipCount: 5, clipsId: "1:2:3", logs: []
+    } };
+    const instance = collector({ stored, clipStatusResponse: status, clipStatusError: error });
+    const result = await instance.request({ type: "get-state" });
+    assert.equal(result.storedClipCount, expected);
+    assert.equal(result.storedPageCount, 7);
+    assert.equal(result.storedBookmarkCount, 4);
+    assert.equal(result.clipsCheck.ok, code !== null);
+    if (code) assert.ok(stored.management.logs.some((entry) => entry.code === code));
+    else assert.equal(stored.management.clipsId, "1:2:3");
+  }
+});
+
+test("clip counts survive rotation and delayed retained confirmations but reject stale removed segments", async () => {
+  const stored = { management: { captureEnabled: true, storedClipCount: 5, clipsId: "1:2:3", logs: [] } };
+  const instance = collector({ stored, deferVisits: true, clipStatusResponse: {
+    ok: true, archivePath: "C:\\Archives\\clips.000001.jsonl", archiveExists: true,
+    archiveId: "1:8:9", archiveIds: ["1:2:3", "1:8:9"], archiveGap: false
+  } });
+  const info = { menuItemId: "save-encrypted-clip", selectionText: "Selected", pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 };
+  instance.clipHandler(info, { id: 1 });
+  instance.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  instance.replyVisit(1, { ok: true, archivePath: "C:\\Archives\\clips.000001.jsonl", archiveId: "1:8:9", archiveCreated: true });
+  await new Promise(setImmediate);
+  instance.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedClipCount, 7);
+  assert.equal(stored.management.clipsPath, "C:\\Archives\\clips.000001.jsonl");
+  assert.deepEqual(stored.management.clipsIds, ["1:2:3", "1:8:9"]);
+
+  const stale = collector({ stored: { management: { captureEnabled: true, storedClipCount: 3, clipsId: "1:8:9", logs: [] } },
+    deferVisits: true, clipStatusResponse: { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveExists: true, archiveId: "1:8:9" } });
+  stale.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  stale.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(stale.stored.management.storedClipCount, 3);
+  assert.ok(stale.stored.management.logs.some((entry) => entry.code === "clipCountUnavailable"));
+  assert.ok(!stale.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+  assert.equal(stale.badges.at(-1), "!");
+});
+
+test("clip timeouts and unconfirmed or unpersisted appends do not increment the count", async () => {
+  const info = { menuItemId: "save-encrypted-clip", selectionText: "Selected", pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 };
+  for (const response of [{ ok: false, errorCode: "archiveDiskFull" }, { ok: true }]) {
+    const instance = collector({ response });
+    instance.clipHandler(info, { id: 1 });
+    await new Promise(setImmediate);
+    assert.equal(instance.stored.management.storedClipCount, 0);
+    assert.ok(!instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+  }
+  const stored = { management: { captureEnabled: true, storedClipCount: 5, clipsId: "1:2:3", logs: [] } };
+  const failure = collector({ stored, storageFails: true });
+  failure.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedClipCount, 5);
+  assert.equal(failure.badges.at(-1), "!");
+  const timeout = collector({ deferVisits: true, fakeTimers: true });
+  timeout.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  timeout.expireTimers();
+  await new Promise(setImmediate);
+  timeout.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:2:3", archiveCreated: true });
+  await new Promise(setImmediate);
+  assert.equal(timeout.stored.management.storedClipCount, 0);
+  assert.ok(timeout.stored.management.logs.some((entry) => entry.code === "nativeTimeout"));
+});
+
+test("a clip status timeout preserves its count and ignores a late missing-file response", async () => {
+  const stored = { management: { captureEnabled: true, storedClipCount: 5, clipsId: "1:2:3", logs: [] } };
+  const instance = collector({ stored, deferClipStatus: true, fakeTimers: true });
+  const pending = instance.request({ type: "get-state" });
+  await new Promise(setImmediate);
+  instance.expireTimers();
+  const result = await pending;
+  assert.equal(result.clipsCheck.ok, false);
+  assert.equal(result.storedClipCount, 5);
+  instance.replyClipStatus(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveExists: false, archiveId: null });
+  await new Promise(setImmediate);
+  assert.equal(stored.management.storedClipCount, 5);
+  assert.equal(stored.management.clipsId, "1:2:3");
 });
 
 test("clip capture rejects empty, oversized, private, changed, and non-HTTP selections and reports uncertain timeouts", async () => {
