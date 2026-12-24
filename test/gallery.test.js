@@ -8,7 +8,7 @@ const os = require("node:os");
 const { setTimeout: delay } = require("node:timers/promises");
 const { spawn } = require("node:child_process");
 const http = require("node:http");
-const { generateKeys, unlockPrivate, seal, MAX_IMAGE_RECORD } = require("../native/crypto");
+const { generateKeys, unlockPrivate, seal, MAX_RECORD, MAX_IMAGE_RECORD } = require("../native/crypto");
 const { paths } = require("../native/archive");
 const { createGallery } = require("../native/gallery");
 
@@ -57,6 +57,12 @@ function rawGet(url, headers) {
     });
     request.on("error", reject);
   });
+}
+
+function writeRecords(dir, kind, records, suffix = "") {
+  const name = { history: "archive", bookmarks: "bookmarks", clips: "clips", sessions: "sessions" }[kind];
+  fs.writeFileSync(path.join(dir, `${name}${suffix}.jsonl`), records.map((record) =>
+    JSON.stringify(seal(record, keys.publicKeys, true))).join("\n") + (records.length ? "\n" : ""));
 }
 
 test("gallery requires a one-time code, serves uncached images, and locks without modifying archives", async (t) => {
@@ -143,6 +149,92 @@ test("gallery filters titles and URLs, sorts and groups sites, and reads retaine
     kind: "image", ...images[0], width: 1, height: 1, imageB64: png
   }, keys.publicKeys, true, MAX_IMAGE_RECORD)) + "\n");
   assert.equal((await query("")).total, 13);
+});
+
+test("archive browser indexes every record kind with isolated counts, search, date filters, and lazy details", async (t) => {
+  const { dir } = directory(t);
+  const visit = { timestamp: "2026-12-24T23:59:59.000Z", url: "https://history.test/private", transitionType: "link" };
+  writeRecords(dir, "history", [visit, { ...visit, timestamp: "2026-12-25T00:00:00.000Z" }]);
+  writeRecords(dir, "bookmarks", [{ kind: "bookmark", timestamp: visit.timestamp, url: "https://favorites.test/", title: "Zulu" }]);
+  writeRecords(dir, "bookmarks", [{ kind: "bookmark", timestamp: visit.timestamp, url: "https://favorites.test/other", title: "<script>Alpha</script>" }], ".000001");
+  const clip = { kind: "clip", timestamp: visit.timestamp, url: "https://frame.test/", pageUrl: "https://parent.test/",
+    title: "Clip title", text: "Find this preview\n" + "private full text ".repeat(100) };
+  writeRecords(dir, "clips", [clip]);
+  const session = { kind: "session", timestamp: visit.timestamp, tabs: [
+    { url: "https://a.test/", title: "A pinned tab", index: 0, pinned: true },
+    { url: "https://b.test/", title: "<img src=x onerror=alert(1)>", index: 2, pinned: false }
+  ] };
+  writeRecords(dir, "sessions", [session]);
+  const originals = fs.readdirSync(dir).map((file) => [file, fs.readFileSync(path.join(dir, file))]);
+  const viewer = await start(t, dir);
+  assert.equal((await fetch(`${viewer.url}/api/records?kind=history`)).status, 401);
+  assert.equal((await fetch(`${viewer.url}/record/clips/0`)).status, 401);
+  const auth = await unlock(viewer);
+  assert.equal((await fetch(`${viewer.url}/record/sessions/0`, { headers: { ...auth, Origin: "https://attacker.test" } })).status, 403);
+  const query = async (kind, params = "") => {
+    const response = await fetch(`${viewer.url}/api/records?kind=${kind}&${params}`, { headers: auth });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response.json();
+  };
+  const history = await query("history", "from=2026-12-24&to=2026-12-24");
+  assert.equal(history.total, 1);
+  assert.equal(history.items[0].transitionType, "link");
+  assert.deepEqual(history.counts, { history: 2, bookmarks: 2, clips: 1, sessions: 1, images: 1 });
+  assert.equal((await query("history", "q=HISTORY.TEST")).total, 2);
+  assert.equal((await query("bookmarks", "sort=title")).items[0].title, "<script>Alpha</script>");
+  const clips = await query("clips", "q=FIND%20THIS%20PREVIEW");
+  assert.equal(clips.total, 1);
+  assert.equal(clips.items[0].preview, clip.text.slice(0, 240));
+  assert.ok(!JSON.stringify(clips).includes(clip.text));
+  const fullClip = await fetch(`${viewer.url}/record/clips/0`, { headers: auth });
+  assert.deepEqual(await fullClip.json(), clip);
+  const sessions = await query("sessions", "q=A%20PINNED%20TAB&group=site");
+  assert.equal(sessions.items[0].tabCount, 2);
+  assert.equal(sessions.items[0].site, "Multiple sites");
+  assert.equal((await query("sessions", "q=b.test")).total, 1);
+  assert.deepEqual(await (await fetch(`${viewer.url}/record/sessions/0`, { headers: auth })).json(), session);
+  assert.equal((await query("images")).total, 1);
+  for (const params of ["kind=invalid", "kind=__proto__", "from=2026-02-31", "from=2026-12-25&to=2026-12-24"]) {
+    assert.equal((await fetch(`${viewer.url}/api/records?${params}`, { headers: auth })).status, 400);
+  }
+  assert.equal((await fetch(`${viewer.url}/record/images/0`, { headers: auth })).status, 404);
+  assert.equal((await fetch(`${viewer.url}/record/clips/100`, { headers: auth })).status, 404);
+  await viewer.close();
+  for (const [file, bytes] of originals) assert.deepEqual(fs.readFileSync(path.join(dir, file)), bytes);
+});
+
+test("archive browser works without images, leaves missing kinds empty, and rejects substituted or oversized records", async (t) => {
+  const { dir } = directory(t);
+  fs.unlinkSync(paths(dir).images);
+  const bookmark = { kind: "bookmark", timestamp: "2026-12-24T00:00:00.000Z", url: "https://favorites.test/", title: "Only a favorite" };
+  writeRecords(dir, "bookmarks", [bookmark]);
+  const viewer = await start(t, dir);
+  const auth = await unlock(viewer);
+  const result = await (await fetch(`${viewer.url}/api/records?kind=history`, { headers: auth })).json();
+  assert.equal(result.total, 0);
+  assert.equal(result.counts.bookmarks, 1);
+  assert.equal(result.counts.images, 0);
+  await viewer.close();
+  fs.renameSync(paths(dir).bookmarks, paths(dir).archive);
+  await assert.rejects(createGallery(dir, privateKeys), /Cannot authenticate or parse archive/);
+  fs.writeFileSync(paths(dir).archive, "x".repeat(MAX_RECORD + 1) + "\n");
+  await assert.rejects(createGallery(dir, privateKeys), /record is too large/);
+});
+
+test("on-demand text reads lock the browser if a snapshot record is replaced", async (t) => {
+  const { dir } = directory(t);
+  const clip = { kind: "clip", timestamp: "2026-12-24T00:00:00.000Z", url: "https://clip.test/",
+    pageUrl: "https://clip.test/", title: "Clip", text: "original text" };
+  writeRecords(dir, "clips", [clip]);
+  const errors = [];
+  const viewer = await start(t, dir, { onError: (message) => errors.push(message) });
+  const auth = await unlock(viewer);
+  writeRecords(dir, "clips", [{ ...clip, text: "replaced text" }]);
+  const response = await fetch(`${viewer.url}/record/clips/0`, { headers: auth });
+  assert.equal(response.status, 500);
+  await viewer.closed;
+  assert.equal(errors.length, 1);
 });
 
 test("gallery stops on incomplete or unauthenticated records and detects later corruption", async (t) => {

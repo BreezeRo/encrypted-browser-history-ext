@@ -269,4 +269,4 @@ async function appendRecord(directory, payload, encryptTimestamps, kind) {
   }
 }
 
-module.exports = { appendVisit, appendBookmark, appendCapture, appendImage, archiveStatus, listArchives, checkArchiveTail, readPublicKeys, paths, validateVisit, validateCapture, validateImage, ROTATION_BYTES, MAX_IMAGE_BYTES };
+module.exports = { appendVisit, appendBookmark, appendCapture, appendImage, archiveStatus, listArchives, checkArchiveTail, readPublicKeys, paths, validateVisit, validateBookmark, validateCapture, validateImage, ROTATION_BYTES, MAX_IMAGE_BYTES };

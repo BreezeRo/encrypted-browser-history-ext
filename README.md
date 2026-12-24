@@ -116,7 +116,7 @@ try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
 
 Both output files contain plaintext; secure or remove them separately when finished. `CreateNew` refuses to overwrite an existing image. A timed-out save may already be in the archive; no automatic retry is made.
 
-## Separate local image gallery
+## Separate local archive browser
 
 The gallery is an **external reader**, not an extension page. The extension remains write-only and has no gallery connection, reader keys, password field, or decryption permissions.
 
@@ -124,19 +124,23 @@ The gallery is an **external reader**, not an extension page. The extension rema
 node .\native\cli.js gallery
 ```
 
-Enter your archive passphrase **in the terminal**. The reader authenticates the image archive, then prints a random loopback URL and a one-time code. Open that URL and enter the code in its login form. Neither the passphrase nor private keys enter the browser; the access code is not placed in a URL. Keep the terminal and code private.
+Enter your archive passphrase **in the terminal**. The reader authenticates all existing archive types, then prints a random loopback URL and a one-time code. Open that URL and enter the code in its login form. Neither the passphrase nor private keys enter the browser; the access code is not placed in a URL. Keep the terminal and code private.
 
-The minimalist gallery shows 12 images per page. Search titles/URLs, sort by newest, oldest, or site, and optionally group by site. Grouping uses the URL hostname; groups can span pages. No source sites are opened or fetched.
+The read-only browser has **History**, **Favorites**, **Clips**, **Sessions**, and **Images** tabs, with 12 records per page and snapshot totals independent of the extension's counters. Missing archive types appear empty; images are not required to start it.
+
+Search titles/URLs, clip previews (the first 240 characters), and session tab titles/URLs. Filter capture dates using inclusive **From/To UTC days**, sort by newest, oldest, site, or title, and optionally group by site. Grouping uses the URL hostname; mixed-site sessions are grouped as **Multiple sites**, and groups can span pages. Expand **Read full clip** or **Show tabs** to decrypt complete records on demand. Images keep their existing gallery layout.
+
+There is no automatic site loading, remote favicon fetching, edit, deletion, or export action. **Open site** is available only for HTTP(S) addresses and asks for confirmation: opening it creates fresh browsing activity. It opens a separate tab without an opener or referrer. Browser extensions and sync may still observe that new browsing activity.
 
 Select **Lock & exit**, close/navigate away from the gallery tab, or press **Ctrl+C** in the terminal to stop the reader. It also stops after **5 minutes without gallery navigation** or **30 minutes total**, including time waiting for login. After locking, restart the command and unlock again. Reloading the gallery is not a way to resume a session.
 
 ### Isolation and limitations
 
 - The server binds only to `127.0.0.1` on a random port. A single-use random code grants an in-memory authorization token; authenticated fetches and host/origin/fetch-site checks prevent cross-site access. No authentication cookie is used, avoiding cookie sharing across loopback ports. There is no CORS access, embedding, external script, or external network dependency.
-- Responses use `Cache-Control: no-store`, a restrictive content security policy, and no-referrer headers. The page uses no local storage, IndexedDB, service worker, or persistent thumbnail cache. Startup decrypts each complete record to authenticate it and extract metadata, discarding its image data afterward; this can take time for large archives. Only metadata is retained by the reader. Requested images are decrypted again and displayed through temporary blob URLs, revoked when clearing the view, not exported to disk.
-- The reader opens archives read-only and indexes a fixed snapshot of all retained image segments. New captures require restarting the reader. Missing segments, incomplete tails, invalid records, or detected changes fail closed. Do not edit archives while viewing; a simultaneous append can cause startup to fail, in which case wait and retry.
-- **This is not protection against a compromised live browser or computer.** Images, titles, and URLs are plaintext in browser memory while unlocked. Other extensions, screenshots, developer tools, OS paging/crash dumps, browser session machinery, and terminal logging can expose data. No-store and clearing the page cannot guarantee forensic erasure; JavaScript strings and native key objects cannot be reliably zeroized.
-- Prefer a separate browser profile with no untrusted extensions, sync disabled, and history cleared on exit. Pause capture in the collector if using the same profile. The gallery URL can appear in browser history, but contains no code or private image metadata. Saving/downloading images or taking screenshots explicitly creates plaintext outside this protection.
+- Responses use `Cache-Control: no-store`, a restrictive content security policy, and no-referrer headers. The page uses no local storage, IndexedDB, service worker, or persistent thumbnail cache. Startup decrypts each complete record to authenticate it and extract metadata, discarding full clip/image data afterward; this can take time for large archives. Metadata, clip previews, and searchable session-tab metadata are retained in reader memory. Requested details/images are decrypted again; images use temporary blob URLs, revoked when clearing the view, not exported to disk.
+- The reader opens archives read-only and indexes a fixed snapshot of all retained segments. New captures require restarting the reader. Missing segments, incomplete tails, invalid records in any existing type, or changes to a requested record fail closed. Do not edit archives while viewing; a simultaneous append can cause startup to fail, in which case wait and retry.
+- **This is not protection against a compromised live browser or computer.** History, favorites, selected text, session tabs, and images are plaintext in browser memory when viewed. Other extensions, screenshots, developer tools, OS paging/crash dumps, browser session machinery, and terminal logging can expose data. No-store and clearing the page cannot guarantee forensic erasure; JavaScript strings and native key objects cannot be reliably zeroized.
+- Prefer a separate browser profile with no untrusted extensions, sync disabled, and history cleared on exit. Pause capture in the collector if using the same profile. The archive-browser URL can appear in browser history, but contains no code or private record metadata. Saving/downloading images or taking screenshots explicitly creates plaintext outside this protection.
 
 The archive encryption and native append-only collector are unchanged. This optional viewer relaxes the original no-browser-viewing goal only for the external reader.
 

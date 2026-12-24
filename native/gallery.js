@@ -5,26 +5,48 @@ const path = require("node:path");
 const http = require("node:http");
 const crypto = require("node:crypto");
 const { setImmediate: yieldToRequests } = require("node:timers/promises");
-const { open, MAX_IMAGE_RECORD } = require("./crypto");
-const { listArchives, checkArchiveTail, validateImage } = require("./archive");
+const { open, MAX_RECORD, MAX_IMAGE_RECORD } = require("./crypto");
+const { listArchives, checkArchiveTail, validateVisit, validateBookmark, validateCapture, validateImage } = require("./archive");
 
 const PAGE_SIZE = 12;
 const IDLE_MS = 5 * 60 * 1000;
 const SESSION_MS = 30 * 60 * 1000;
+const KINDS = { history: undefined, bookmarks: "bookmark", clips: "clip", sessions: "session", images: "image" };
 
-function readImage(record, keys) {
-  const image = open(JSON.parse(record.toString("utf8")), keys, MAX_IMAGE_RECORD);
-  if (image?.kind !== "image") throw new Error("Invalid image record type");
-  return validateImage({ type: "image", image });
+function readRecord(record, keys, kind) {
+  const payload = open(JSON.parse(record.toString("utf8")), keys, kind === "images" ? MAX_IMAGE_RECORD : MAX_RECORD);
+  if (payload?.kind !== KINDS[kind]) throw new Error("Invalid archive record type");
+  if (kind === "history") return validateVisit({ type: "visit", visit: payload });
+  if (kind === "bookmarks") return validateBookmark({ type: "bookmark", bookmark: payload });
+  if (kind === "images") return validateImage({ type: "image", image: payload });
+  const type = KINDS[kind];
+  return validateCapture({ type, [type]: payload }, type);
 }
 
-async function indexImages(directory, keys) {
+function metadata(payload, kind) {
+  const url = payload.url || "";
+  const title = payload.title || "";
+  const urls = kind === "sessions" ? payload.tabs.map((tab) => tab.url) : [url];
+  const sites = [...new Set(urls.map((value) => {
+    const parsed = new URL(value);
+    return parsed.hostname || parsed.protocol;
+  }))].sort();
+  const preview = kind === "clips" ? payload.text.slice(0, 240) : undefined;
+  return { timestamp: payload.timestamp, url, title, site: sites.length === 1 ? sites[0] : "Multiple sites",
+    preview, tabCount: payload.tabs?.length, width: payload.width, height: payload.height,
+    transitionType: payload.transitionType,
+    search: [url, title, preview, payload.pageUrl,
+      ...(payload.tabs || []).flatMap((tab) => [tab.url, tab.title])].join("\n").toLowerCase() };
+}
+
+async function indexArchives(directory, keys) {
   const files = [];
-  const items = [];
+  const collections = Object.fromEntries(Object.keys(KINDS).map((kind) => [kind, []]));
   try {
-    const archives = listArchives(directory, "images");
-    if (!archives.length) throw new Error("No image archive exists");
-    for (const { archivePath } of archives) {
+    const archives = Object.keys(KINDS).flatMap((kind) => listArchives(directory, kind).map((file) => ({ ...file, kind })));
+    if (!archives.length) throw new Error("No archive exists");
+    for (const { archivePath, kind } of archives) {
+      const items = collections[kind];
       const fd = fs.openSync(archivePath, "r");
       files.push(fd);
       const size = checkArchiveTail(fd);
@@ -35,7 +57,7 @@ async function indexImages(directory, keys) {
       let lineNumber = 0;
       for (let position = 0; position < size;) {
         const chunk = Buffer.alloc(Math.min(64 * 1024, size - position));
-        if (fs.readSync(fd, chunk, 0, chunk.length, position) !== chunk.length) throw new Error("Image archive changed while indexing");
+        if (fs.readSync(fd, chunk, 0, chunk.length, position) !== chunk.length) throw new Error("Archive changed while indexing");
         position += chunk.length;
         let start = 0;
         while (start < chunk.length) {
@@ -43,15 +65,14 @@ async function indexImages(directory, keys) {
           const end = newline === -1 ? chunk.length : newline;
           chunks.push(chunk.subarray(start, end));
           length += end - start;
-          if (length > MAX_IMAGE_RECORD) throw new Error("Image archive record is too large");
+          if (length > (kind === "images" ? MAX_IMAGE_RECORD : MAX_RECORD)) throw new Error("Archive record is too large");
           if (newline === -1) break;
           lineNumber++;
           const record = Buffer.concat(chunks, length);
           try {
-            const image = readImage(record, keys);
-            items.push({ id: items.length, fd, offset, length, timestamp: image.timestamp,
-              url: image.url, title: image.title, width: image.width, height: image.height,
-              site: new URL(image.url).hostname });
+            const payload = readRecord(record, keys, kind);
+            items.push({ id: items.length, fd, offset, length,
+              digest: crypto.createHash("sha256").update(record).digest("hex"), ...metadata(payload, kind) });
           } catch (error) {
             throw new Error(`Cannot authenticate or parse ${path.basename(archivePath)} record ${lineNumber}`, { cause: error });
           } finally {
@@ -64,13 +85,32 @@ async function indexImages(directory, keys) {
         }
         await yieldToRequests();
       }
-      if (offset !== size || length) throw new Error("Image archive changed while indexing");
+      if (offset !== size || length) throw new Error("Archive changed while indexing");
     }
-    return { files, items };
+    return { files, collections };
   } catch (error) {
     for (const fd of files) fs.closeSync(fd);
     throw error;
   }
+}
+
+function readItem(item, keys, kind) {
+  const record = Buffer.alloc(item.length);
+  try {
+    if (fs.readSync(item.fd, record, 0, record.length, item.offset) !== record.length ||
+        crypto.createHash("sha256").update(record).digest("hex") !== item.digest) throw new Error("Archive changed after indexing");
+    return readRecord(record, keys, kind);
+  } finally {
+    record.fill(0);
+  }
+}
+
+function dateBoundary(value) {
+  if (!value) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("Invalid date");
+  const date = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== value) throw new Error("Invalid date");
+  return date;
 }
 
 function equalToken(value, expected) {
@@ -98,7 +138,8 @@ async function createGallery(directory, keys, { idleMs = IDLE_MS, sessionMs = SE
     ["/gallery.js", ["text/javascript; charset=utf-8", fs.readFileSync(path.join(__dirname, "gallery-client.js"))]],
     ["/gallery.css", ["text/css; charset=utf-8", fs.readFileSync(path.join(__dirname, "gallery.css"))]]
   ]);
-  const snapshot = await indexImages(directory, keys);
+  const snapshot = await indexArchives(directory, keys);
+  const counts = Object.fromEntries(Object.entries(snapshot.collections).map(([kind, items]) => [kind, items.length]));
   let code = crypto.randomBytes(32).toString("base64url");
   let session = null;
   let attempts = 0;
@@ -150,7 +191,7 @@ async function createGallery(directory, keys, { idleMs = IDLE_MS, sessionMs = SE
           code = null;
           session = crypto.randomBytes(32).toString("base64url");
           touch();
-          json({ token: session, idleMs, remainingMs: Math.max(0, expiresAt - Date.now()) });
+          json({ token: session, idleMs, remainingMs: Math.max(0, expiresAt - Date.now()), counts });
           return;
         }
         if (!session || !equalToken(request.headers.authorization, `Bearer ${session}`)) { send(401, "Gallery locked"); return; }
@@ -159,49 +200,62 @@ async function createGallery(directory, keys, { idleMs = IDLE_MS, sessionMs = SE
           response.end('{"locked":true}', close);
           return;
         }
-        if (request.method === "GET" && url.pathname === "/api/images") {
+        if (request.method === "GET" && ["/api/images", "/api/records"].includes(url.pathname)) {
+          const kind = url.pathname === "/api/images" ? "images" : url.searchParams.get("kind") || "history";
           const q = url.searchParams.get("q") || "";
           const sort = url.searchParams.get("sort") || "newest";
           const group = url.searchParams.get("group") || "none";
           const page = url.searchParams.get("page") || "0";
-          if (q.length > 256 || !["newest", "oldest", "site"].includes(sort) || !["none", "site"].includes(group) ||
-              !/^\d{1,9}$/.test(page) || [...url.searchParams.keys()].some((key) => !["q", "sort", "group", "page"].includes(key))) {
+          let from;
+          let to;
+          try {
+            from = dateBoundary(url.searchParams.get("from"));
+            to = dateBoundary(url.searchParams.get("to"));
+          } catch { send(400, "Invalid date range"); return; }
+          if (!Object.hasOwn(KINDS, kind) || q.length > 256 || !["newest", "oldest", "site", "title"].includes(sort) ||
+              !["none", "site"].includes(group) || (from !== null && to !== null && from > to) ||
+              !/^\d{1,9}$/.test(page) || [...url.searchParams.keys()].some((key) => !["kind", "q", "sort", "group", "page", "from", "to"].includes(key))) {
             send(400, "Invalid gallery query"); return;
           }
           const term = q.toLowerCase();
-          const filtered = snapshot.items.filter((item) => item.url.toLowerCase().includes(term) || item.title.toLowerCase().includes(term));
+          const filtered = snapshot.collections[kind].filter((item) => item.search.includes(term) &&
+            (from === null || Date.parse(item.timestamp) >= from) &&
+            (to === null || Date.parse(item.timestamp) < to + 24 * 60 * 60 * 1000));
           filtered.sort((a, b) => {
             const site = (group === "site" || sort === "site") ? a.site.localeCompare(b.site) : 0;
-            return site || (sort === "oldest" ? Date.parse(a.timestamp) - Date.parse(b.timestamp) :
+            return site || (sort === "title" ? a.title.localeCompare(b.title) : 0) ||
+              (sort === "oldest" ? Date.parse(a.timestamp) - Date.parse(b.timestamp) :
               Date.parse(b.timestamp) - Date.parse(a.timestamp)) || a.id - b.id;
           });
           const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
           const selectedPage = Math.min(Number(page), pages - 1);
           touch();
-          json({ total: filtered.length, pages, page: selectedPage,
+          json({ kind, counts, total: filtered.length, pages, page: selectedPage,
             items: filtered.slice(selectedPage * PAGE_SIZE, (selectedPage + 1) * PAGE_SIZE)
-              .map(({ id, timestamp, url, title, width, height, site }) => ({ id, timestamp, url, title, width, height, site })) });
+              .map(({ id, timestamp, url, title, width, height, site, preview, tabCount, transitionType }) =>
+                ({ id, timestamp, url, title, width, height, site, preview, tabCount, transitionType })) });
+          return;
+        }
+        const detail = /^\/record\/(history|bookmarks|clips|sessions)\/(\d{1,9})$/.exec(request.url);
+        if (request.method === "GET" && detail) {
+          const kind = detail[1];
+          const item = snapshot.collections[kind][Number(detail[2])];
+          if (!item) { send(404, "Record not found"); return; }
+          const payload = readItem(item, keys, kind);
+          touch();
+          json(payload);
           return;
         }
         const match = /^\/image\/(\d{1,9})$/.exec(request.url);
         if (request.method === "GET" && match) {
-          const item = snapshot.items[Number(match[1])];
+          const item = snapshot.collections.images[Number(match[1])];
           if (!item) { send(404, "Image not found"); return; }
-          const record = Buffer.alloc(item.length);
-          let png;
-          try {
-            if (fs.readSync(item.fd, record, 0, record.length, item.offset) !== record.length) throw new Error("Image archive changed");
-            const image = readImage(record, keys);
-            if (image.url !== item.url || image.timestamp !== item.timestamp || image.title !== item.title ||
-                image.width !== item.width || image.height !== item.height) throw new Error("Image archive changed");
-            png = Buffer.from(image.imageB64, "base64");
-            response.once("close", () => png.fill(0));
-            response.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length });
-            response.end(png, () => png.fill(0));
-            touch();
-          } finally {
-            record.fill(0);
-          }
+          const image = readItem(item, keys, "images");
+          const png = Buffer.from(image.imageB64, "base64");
+          response.once("close", () => png.fill(0));
+          response.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length });
+          response.end(png, () => png.fill(0));
+          touch();
           return;
         }
         send(404, "Not found");
@@ -222,7 +276,7 @@ async function createGallery(directory, keys, { idleMs = IDLE_MS, sessionMs = SE
     clearTimeout(idleTimer);
     clearTimeout(absoluteTimer);
     code = session = keys = null;
-    snapshot.items.length = 0;
+    for (const items of Object.values(snapshot.collections)) items.length = 0;
     for (const fd of snapshot.files) fs.closeSync(fd);
     snapshot.files.length = 0;
     server.close(() => finish());
