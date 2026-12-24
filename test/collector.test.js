@@ -15,7 +15,7 @@ function collector({
   tabs = [], queryError,
   frameResult = [{ frameId: 0, result: { url: "https://example.test/", text: "Selected" } }], frameError,
   viewportResult = { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 },
-  screenshotError, focused = true,
+  screenshotError, focused = true, noticeError,
   tab = { id: 1, url: "https://example.test/", title: "Example page", incognito: false }, tabError
 } = {}) {
   let handler;
@@ -29,6 +29,7 @@ function collector({
   let windowFocused = focused;
   const menus = [];
   const messages = [];
+  const notices = [];
   const statusMessages = [];
   const bookmarkStatusCallbacks = [];
   const clipStatusCallbacks = [];
@@ -153,6 +154,11 @@ function collector({
     },
     scripting: {
       async executeScript(options) {
+        if (options.func?.name === "showCaptureNotice") {
+          if (noticeError) throw new Error(noticeError);
+          notices.push(options);
+          return [{ frameId: 0 }];
+        }
         if (frameError) throw new Error(frameError);
         if (options.files) return [{ frameId: 0, documentId: "document-1" }];
         if (options.func.toString().includes("devicePixelRatio")) {
@@ -162,8 +168,10 @@ function collector({
       }
     }
   };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension", "collector.js"), "utf8"), {
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension", "capture-notice.js"), "utf8") + "\n" +
+    fs.readFileSync(path.join(__dirname, "..", "extension", "collector.js"), "utf8"), {
     chrome,
+    importScripts() {},
     console: { error() {}, warn() {} },
     Date,
     URL,
@@ -192,7 +200,7 @@ function collector({
     url: chrome.runtime.getURL(page)
   }, resolve));
   return {
-    handler, historyHandler, clipHandler, installedHandler, menus, messages, statusMessages, badges, stored, request, timers,
+    handler, historyHandler, clipHandler, installedHandler, menus, messages, notices, statusMessages, badges, stored, request, timers,
     queriedWindow: () => queriedWindow,
     setWindowFocused: (value) => { windowFocused = value; },
     captures: () => captures,
@@ -852,7 +860,8 @@ test("session query failures, empty windows, excessive tab counts, and timeouts 
 });
 
 test("selected-text menu saves encrypted frame clips while paused and excluded without persisting text or URLs", async () => {
-  const instance = collector({ frameResult: [{ frameId: 2, result: { url: "https://frame.test/selected", text: "  Private selected text  " } }] });
+  const instance = collector({ frameResult: [{ frameId: 2, documentId: "selected-document",
+    result: { url: "https://frame.test/selected", text: "  Private selected text  " } }] });
   instance.installedHandler();
   assert.equal(instance.menus[0].contexts[0], "selection");
   await instance.request({ type: "set-enabled", enabled: false });
@@ -871,6 +880,42 @@ test("selected-text menu saves encrypted frame clips while paused and excluded w
   assert.ok(instance.stored.management.logs.some((entry) => entry.code === "clipSaved"));
   assert.ok(!JSON.stringify(instance.stored).includes("Private selected text"));
   assert.ok(!JSON.stringify(instance.stored).includes("frame.test"));
+  assert.equal(instance.notices.length, 1);
+  assert.deepEqual(Array.from(instance.notices[0].target.documentIds), ["selected-document"]);
+  assert.deepEqual(Array.from(instance.notices[0].args), ["Encrypted text clip saved."]);
+});
+
+test("text clip notices require a confirmed save, and notice failures do not undo or retry it", async () => {
+  const info = { menuItemId: "save-encrypted-clip", selectionText: "Selected",
+    pageUrl: "https://example.test/", frameUrl: "https://example.test/", frameId: 0 };
+  const pending = collector({ deferVisits: true, fakeTimers: true });
+  pending.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  assert.equal(pending.notices.length, 0);
+  pending.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\clips.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  await new Promise(setImmediate);
+  assert.equal(pending.notices.length, 1);
+  for (const response of [{ ok: false, errorCode: "archiveDiskFull" }, { ok: true }]) {
+    const failed = collector({ response });
+    failed.clipHandler(info, { id: 1 });
+    await new Promise(setImmediate);
+    assert.equal(failed.notices.length, 0);
+  }
+  const timeout = collector({ deferVisits: true, fakeTimers: true });
+  timeout.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  timeout.expireTimers();
+  await new Promise(setImmediate);
+  assert.equal(timeout.notices.length, 0);
+
+  const denied = collector({ noticeError: "The document navigated away" });
+  denied.clipHandler(info, { id: 1 });
+  await new Promise(setImmediate);
+  assert.equal(denied.stored.management.storedClipCount, 1);
+  assert.equal(denied.messages.length, 1);
+  assert.ok(denied.stored.management.logs.some((entry) => entry.code === "clipSaved"));
+  assert.ok(denied.stored.management.logs.some((entry) => entry.code === "clipNoticeUnavailable"));
+  assert.ok(!denied.stored.management.logs.some((entry) => entry.code === "clipCountUnavailable"));
 });
 
 test("clip counts migrate from older state and persist across concurrent saves, restart, settings, and clearing logs", async () => {

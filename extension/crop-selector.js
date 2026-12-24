@@ -3,11 +3,7 @@
 (() => {
   chrome.runtime.sendMessage({ type: "image-crop-register" }, (registration) => {
   if (chrome.runtime.lastError || !registration?.ok || typeof registration.token !== "string") {
-    const notice = document.createElement("div");
-    notice.style.cssText = "all:initial!important;position:fixed!important;top:12px!important;right:12px!important;z-index:2147483647!important;background:#222!important;color:#fff!important;padding:10px!important;font:14px system-ui!important";
-    notice.textContent = "Could not start image capture. Check Management.";
-    document.documentElement.append(notice);
-    setTimeout(() => notice.remove(), 6000);
+    showCaptureNotice("Could not start image capture. Check Management.");
     return;
   }
   const token = registration.token;
@@ -51,13 +47,9 @@
     const send = () => chrome.runtime.sendMessage({ type: "image-crop-complete", token, selection: rect }, (response) => {
       const error = chrome.runtime.lastError;
       if (!rect && !error && !interrupted) return;
-      const notice = document.createElement("div");
-      notice.style.cssText = "all:initial!important;position:fixed!important;top:12px!important;right:12px!important;z-index:2147483647!important;background:#222!important;color:#fff!important;padding:10px!important;font:14px system-ui!important";
-      notice.textContent = interrupted ? "Image selection was interrupted. Start a new selection." :
+      showCaptureNotice(interrupted ? "Image selection was interrupted. Start a new selection." :
         error ? "Image clip could not be confirmed. Check Management." :
-        response?.ok ? "Encrypted image clip saved." : response?.error || "Image clip could not be confirmed. Check Management.";
-      document.documentElement.append(notice);
-      setTimeout(() => notice.remove(), 6000);
+        response?.ok ? "Encrypted image clip saved." : response?.error || "Image clip could not be confirmed. Check Management.");
     });
     if (rect) requestAnimationFrame(() => requestAnimationFrame(send));
     else send();

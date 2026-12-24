@@ -1,5 +1,7 @@
 "use strict";
 
+importScripts("capture-notice.js");
+
 const DIAGNOSTICS = {
   tabUnavailable: { level: "error", message: "Could not inspect a navigation tab. The visit was not archived." },
   hostUnavailable: { level: "error", message: "Native host connection failed. Check native host installation and registration." },
@@ -35,6 +37,7 @@ const DIAGNOSTICS = {
   clipsMissing: { level: "warning", message: "The clips archive is missing. The clip counter was reset." },
   clipsRecreated: { level: "warning", message: "The clips archive was recreated or replaced. Its counter now tracks the current file." },
   clipCountUnavailable: { level: "error", message: "The clip was appended, but its current archive or local count could not be verified. Open Management before retrying." },
+  clipNoticeUnavailable: { level: "warning", message: "The clip was saved, but its on-page notice could not be shown. Check Management; do not save it again just to get a notice." },
   imagesMissing: { level: "warning", message: "The image clips archive is missing. The image counter was reset." },
   imagesRecreated: { level: "warning", message: "The image clips archive was recreated or replaced. Its counter now tracks the current file." },
   imageCountUnavailable: { level: "error", message: "The image was appended, but its current archive or local count could not be verified. Open Management before retrying." },
@@ -490,6 +493,18 @@ async function saveClip(info, tab) {
     chrome.action.setBadgeText({ text: "OK" });
   }
   chrome.action.setTitle({ title: `Encrypted clip append confirmed${state.captureEnabled ? "" : " - history capture paused"} - open Management for diagnostics` });
+  try {
+    const notices = await chrome.scripting.executeScript({
+      target: typeof result[0].documentId === "string" ?
+        { tabId: tab.id, documentIds: [result[0].documentId] } : { tabId: tab.id, frameIds: [info.frameId] },
+      func: showCaptureNotice,
+      args: ["Encrypted text clip saved."]
+    });
+    if (!Array.isArray(notices) || notices.length !== 1) throw new Error("Clip notice was not displayed");
+  } catch (error) {
+    console.error("Saved clip notice could not be displayed:", error);
+    await report("clipNoticeUnavailable");
+  }
 }
 
 async function selectedTab(tabId, windowId, url, requireFocus = true) {
@@ -523,7 +538,7 @@ async function startImageCrop(message) {
     expires: Date.now() + 60000, documentId: null, injectedDocumentId: null };
   imageSelections.set(message.tabId, selection);
   try {
-    const results = await chrome.scripting.executeScript({ target: { tabId: message.tabId }, files: ["crop-selector.js"] });
+    const results = await chrome.scripting.executeScript({ target: { tabId: message.tabId }, files: ["capture-notice.js", "crop-selector.js"] });
     if (!Array.isArray(results) || results.length !== 1 || typeof results[0].documentId !== "string" ||
         (selection.documentId !== null && selection.documentId !== results[0].documentId)) {
       throw new Error("Image selector did not start in the expected document");
