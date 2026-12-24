@@ -1,0 +1,8 @@
+node_modules/
+*.log
+archive.jsonl
+archive.lock
+private-keys.json
+public-keys.json
+host.cmd
+host.json

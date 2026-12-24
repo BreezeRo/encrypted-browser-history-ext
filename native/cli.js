@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const { Writable } = require("node:stream");
+const { spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { generateKeys, unlockPrivate, open, MAX_RECORD } = require("./crypto");
+const { appendVisit, archiveStatus, paths } = require("./archive");
+
+const HOST = "com.edge_history_pq_archiver";
+
+function directory() {
+  if (!process.env.LOCALAPPDATA) throw new Error("LOCALAPPDATA is not set");
+  return path.join(process.env.LOCALAPPDATA, "EdgeHistoryPQArchive");
+}
+
+function secretPrompt(prompt) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error("A terminal is required for passphrase entry");
+  return new Promise((resolve, reject) => {
+    const muted = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+    const rl = readline.createInterface({ input: process.stdin, output: muted, terminal: true });
+    let completed = false;
+    process.stderr.write(prompt);
+    rl.once("SIGINT", () => {
+      rl.close();
+      reject(new Error("Passphrase entry cancelled"));
+    });
+    rl.question("", (answer) => {
+      completed = true;
+      rl.close();
+      process.stderr.write("\n");
+      resolve(Buffer.from(answer, "utf8"));
+    });
+    rl.once("close", () => {
+      if (!completed) reject(new Error("Passphrase entry cancelled"));
+    });
+  });
+}
+
+async function initialize(dir) {
+  const files = paths(dir);
+  if (fs.existsSync(files.publicKeys) || fs.existsSync(files.privateKeys)) {
+    throw new Error("Key files already exist; initialization will not overwrite them");
+  }
+  const passphrase = await secretPrompt("New passphrase (at least 12 UTF-8 bytes): ");
+  let confirmation;
+  try {
+    if (passphrase.length < 12) throw new Error("Passphrase must be at least 12 UTF-8 bytes");
+    confirmation = await secretPrompt("Confirm passphrase: ");
+    if (!passphrase.equals(confirmation)) throw new Error("Passphrases do not match");
+    const keys = generateKeys(passphrase);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(files.privateKeys, JSON.stringify(keys.privateKeys) + "\n", { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(files.publicKeys, JSON.stringify(keys.publicKeys) + "\n", { flag: "wx", mode: 0o600 });
+    process.stderr.write(`Created keys in ${dir}. Back up both key files securely.\n`);
+  } finally {
+    passphrase.fill(0);
+    if (confirmation) confirmation.fill(0);
+  }
+}
+
+function install(dir, extensionId) {
+  if (process.platform !== "win32") throw new Error("Native host installation is supported on Windows only");
+  if (!/^[a-p]{32}$/.test(extensionId || "")) throw new Error("Expected a 32-character Edge extension ID");
+  if (!fs.existsSync(paths(dir).publicKeys)) throw new Error("Initialize keys before installing the native host");
+  const executable = process.execPath;
+  const script = __filename;
+  if ([executable, script].some((value) => /[%"\r\n]/.test(value))) {
+    throw new Error("Node and script paths must not contain percent signs, quotes, or newlines");
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const launcher = path.join(dir, "host.cmd");
+  const manifestPath = path.join(dir, "host.json");
+  fs.writeFileSync(launcher, `@echo off\r\n"${executable}" "${script}" native\r\n`, "utf8");
+  fs.writeFileSync(manifestPath, JSON.stringify({
+    name: HOST,
+    description: "Edge History PQ Archiver",
+    path: launcher,
+    type: "stdio",
+    allowed_origins: [`chrome-extension://${extensionId}/`]
+  }, null, 2) + "\n", "utf8");
+  const registryKey = `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST}`;
+  const result = spawnSync("reg.exe", ["add", registryKey, "/ve", "/t", "REG_SZ", "/d", manifestPath, "/f"], { encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Native host registration failed: ${result.stderr.trim()}`);
+  process.stderr.write(`Registered ${HOST} for ${extensionId}.\n`);
+}
+
+function sendResponse(response) {
+  const body = Buffer.from(JSON.stringify(response), "utf8");
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length);
+  process.stdout.end(Buffer.concat([header, body]));
+}
+
+function nativeHost(dir) {
+  let input = Buffer.alloc(0);
+  let handled = false;
+  process.stdin.on("data", async (chunk) => {
+    if (handled) return;
+    if (input.length + chunk.length > MAX_RECORD + 4) {
+      handled = true;
+      process.stdin.destroy();
+      input.fill(0);
+      sendResponse({ ok: false, error: "Message is too large" });
+      return;
+    }
+    input = Buffer.concat([input, chunk]);
+    if (input.length < 4) return;
+    const length = input.readUInt32LE();
+    if (length > MAX_RECORD) {
+      handled = true;
+      process.stdin.destroy();
+      input.fill(0);
+      sendResponse({ ok: false, error: "Message is too large" });
+      return;
+    }
+    if (input.length < length + 4) return;
+    handled = true;
+    process.stdin.destroy();
+    try {
+      let message;
+      try {
+        message = JSON.parse(input.subarray(4, length + 4).toString("utf8"));
+      } catch {
+        throw new Error("Invalid native message");
+      }
+      if (message?.type === "archive-status") {
+        sendResponse({ ok: true, ...archiveStatus(dir) });
+      } else {
+        const result = await appendVisit(dir, message);
+        sendResponse({ ok: true, archivePath: paths(dir).archive, ...result });
+      }
+    } catch (error) {
+      console.error("Native host:", error.message);
+      sendResponse({ ok: false, error: error.message });
+    } finally {
+      input.fill(0);
+    }
+  });
+  process.stdin.on("end", () => {
+    if (!handled) process.stderr.write("Native host: incomplete message\n");
+  });
+}
+
+async function readArchive(dir) {
+  const files = paths(dir);
+  const publicKeys = JSON.parse(fs.readFileSync(files.publicKeys, "utf8"));
+  const encrypted = JSON.parse(fs.readFileSync(files.privateKeys, "utf8"));
+  const passphrase = await secretPrompt("Passphrase: ");
+  let keys;
+  try {
+    keys = unlockPrivate(encrypted, publicKeys, passphrase);
+  } finally {
+    passphrase.fill(0);
+  }
+  const fd = fs.openSync(files.archive, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size > 0) {
+      const lastByte = Buffer.alloc(1);
+      if (fs.readSync(fd, lastByte, 0, 1, size - 1) !== 1 || lastByte[0] !== 10) {
+        throw new Error("Archive has an incomplete last record");
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const lines = readline.createInterface({ input: fs.createReadStream(files.archive, { encoding: "utf8" }), crlfDelay: Infinity });
+  let lineNumber = 0;
+  for await (const line of lines) {
+    lineNumber++;
+    let visit;
+    try {
+      if (!line || Buffer.byteLength(line, "utf8") > MAX_RECORD) throw new Error("Invalid record size");
+      visit = open(JSON.parse(line), keys);
+    } catch {
+      throw new Error(`Cannot authenticate or parse archive record ${lineNumber}`);
+    }
+    if (!process.stdout.write(JSON.stringify(visit) + "\n")) await once(process.stdout, "drain");
+  }
+}
+
+async function main() {
+  const dir = directory();
+  const command = process.argv[2];
+  if (command === "init" && process.argv.length === 3) await initialize(dir);
+  else if (command === "install" && process.argv.length === 4) install(dir, process.argv[3]);
+  else if (command === "native") nativeHost(dir);
+  else if (command === "read" && process.argv.length === 3) await readArchive(dir);
+  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read>");
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { main, nativeHost };

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>History Archiver Management</title>
+  <link rel="stylesheet" href="management.css">
+  <script src="management.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Edge History PQ Archiver</p>
+      <h1>Management</h1>
+      <p>Capture controls and local diagnostics. Archive reading stays outside Edge.</p>
+    </header>
+    <p id="status" role="status" aria-live="polite">Loading settings...</p>
+    <section aria-labelledby="count-heading">
+      <h2 id="count-heading">Stored pages</h2>
+      <p><output id="stored-page-count" aria-live="polite">Loading...</output> confirmed visits since local tracking began.</p>
+      <p>Counts successful native host confirmations, including repeat visits. Older archive records are not counted, and the archive is never scanned. Clearing extension data resets this counter, not the archive.</p>
+      <h3>Archive file path</h3>
+      <p id="archive-path">Not reported yet. Refresh to check the native host.</p>
+      <p>This is the latest path reported by the native host. The archive remains outside the Edge profile. Opening or refreshing management checks whether the file exists; confirmed absence resets the local count.</p>
+    </section>
+    <section aria-labelledby="settings-heading">
+      <h2 id="settings-heading">Settings</h2>
+      <label class="toggle"><input id="capture-enabled" type="checkbox" disabled> Enable history capture</label>
+      <p>Visits are sealed immediately. Pausing does not delete the archive; missed visits cannot be recovered.</p>
+      <p>No passphrase, private key, or decryption settings are stored here.</p>
+      <label class="toggle"><input id="encrypt-timestamps" type="checkbox" disabled> Encrypt archive timestamps</label>
+      <p>Enabled by default. Previously saved choices are preserved.</p>
+      <p>Visit timestamps are always encrypted. Enable this to also move new records' archive timestamps into the encrypted payload. Existing records are not changed.</p>
+      <p>Diagnostic times, filesystem timestamps, record order, and live activity can still reveal timing. This option requires the updated native host and reader; unsupported hosts reject these visits instead of writing visible timestamps.</p>
+    </section>
+    <section aria-labelledby="warnings-heading">
+      <h2 id="warnings-heading">Warnings</h2>
+      <ul>
+        <li>Keep Edge wipe-on-close enabled and sync disabled. This page cannot verify those browser settings.</li>
+        <li>Shutdown can interrupt capture. Failed visits are not queued or retried.</li>
+        <li>InPrivate tabs are excluded. Some browser pages cannot be observed.</li>
+        <li>Protection is at rest, not against live compromise. Back up the archive and keys securely.</li>
+      </ul>
+    </section>
+    <section aria-labelledby="logs-heading">
+      <div class="section-heading">
+        <h2 id="logs-heading">Diagnostics</h2>
+        <div>
+          <button id="refresh" type="button">Refresh</button>
+          <button id="clear-logs" type="button" disabled>Clear logs</button>
+        </div>
+      </div>
+      <p>Up to 100 recent entries persist across browser sessions. Only diagnostic codes and their times are stored; no URLs, visit payloads, or raw host errors.</p>
+      <p>Clearing logs acknowledges the error badge; it does not repair failures or prove capture succeeded.</p>
+      <p id="empty-logs" hidden>No diagnostic entries.</p>
+      <ol id="logs"></ol>
+    </section>
+  </main>
+</body>
+</html>

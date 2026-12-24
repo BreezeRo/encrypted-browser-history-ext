@@ -1,0 +1,23 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.6;
+}
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 860px; margin: 40px auto; padding: 0 24px 40px; }
+h1, h2 { line-height: 1.2; }
+h1 { font-size: 2.5rem; margin: 8px 0; }
+h2 { font-size: 1.3rem; }
+.eyebrow { font-weight: 600; }
+section { border: 1px solid GrayText; border-radius: 10px; padding: 20px; margin-top: 20px; }
+.section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.toggle { display: flex; gap: 12px; align-items: center; font-weight: 600; }
+input { width: 20px; height: 20px; }
+button { font: inherit; padding: 6px 12px; cursor: pointer; }
+button:disabled { cursor: default; }
+#status { padding: 12px; border-left: 4px solid GrayText; }
+#status[data-error="true"] { border-color: #d84b4b; }
+#logs { list-style: none; padding: 0; }
+#logs li { border-top: 1px solid GrayText; padding: 12px 0; }
+#logs time { display: block; font-size: 0.9rem; }
+#archive-path { font-family: monospace; overflow-wrap: anywhere; }

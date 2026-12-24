@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Edge History PQ Collector",
+  "version": "1.0.0",
+  "description": "Seals navigation events with a local native host.",
+  "incognito": "not_allowed",
+  "permissions": ["nativeMessaging", "webNavigation", "storage"],
+  "action": {
+    "default_title": "Edge History PQ Collector"
+  },
+  "options_page": "management.html",
+  "background": {
+    "service_worker": "collector.js"
+  }
+}
