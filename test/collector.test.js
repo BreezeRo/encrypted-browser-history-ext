@@ -1069,6 +1069,54 @@ test("image selection captures only the requested viewport rectangle and persist
   assert.equal((await restarted.request({ type: "clear-logs" })).storedImageCount, 1);
 });
 
+test("image context menu starts the existing drag crop while paused and excluded", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Image page", incognito: false };
+  const instance = collector({ tab, fakeTimers: true });
+  instance.installedHandler();
+  const menu = instance.menus.find((item) => item.id === "crop-encrypted-image");
+  assert.equal(menu.title, "Crop encrypted image");
+  assert.ok(menu.contexts.includes("page"));
+  assert.ok(menu.contexts.includes("image"));
+  assert.deepEqual(Array.from(menu.documentUrlPatterns), ["http://*/*", "https://*/*"]);
+  await instance.request({ type: "set-enabled", enabled: false });
+  await instance.request({ type: "set-exclusions", domains: ["example.test"] });
+  instance.clipHandler({ menuItemId: menu.id, pageUrl: tab.url, srcUrl: "https://images.test/private.png" }, tab);
+  await new Promise(setImmediate);
+  assert.equal(instance.captures(), 0);
+  assert.equal(instance.messages.length, 0);
+  const registered = await instance.imageRequest({ type: "image-crop-register" });
+  assert.equal(registered.ok, true);
+  const result = await instance.imageRequest({ type: "image-crop-complete", token: registered.token, selection: {
+    x: 10, y: 20, width: 30, height: 40,
+    viewport: { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 }
+  } });
+  assert.equal(result.ok, true);
+  assert.equal(instance.messages[0].message.type, "image-private-timestamps");
+  assert.equal(instance.messages[0].message.image.url, tab.url);
+  assert.equal(instance.stored.management.storedImageCount, 1);
+  assert.equal(instance.stored.management.storedClipCount, 0);
+  assert.ok(!JSON.stringify(instance.stored).includes("images.test"));
+});
+
+test("image context menu rejects missing, private, changed, and restricted tabs", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
+  for (const [options, clickedTab, pageUrl, code] of [
+    [{ tab }, undefined, tab.url, "imageCaptureFailed"],
+    [{ tab: { ...tab, incognito: true } }, { ...tab, incognito: true }, tab.url, "imageCaptureFailed"],
+    [{ tab }, tab, "https://previous.test/", "imageCaptureFailed"],
+    [{ tab }, tab, "edge://settings/", "imageCaptureFailed"],
+    [{ tab, frameError: "Cannot access the selected page" }, tab, tab.url, "imageSelectorUnavailable"]
+  ]) {
+    const instance = collector({ ...options, fakeTimers: true });
+    instance.clipHandler({ menuItemId: "crop-encrypted-image", pageUrl }, clickedTab);
+    await new Promise(setImmediate);
+    assert.equal(instance.captures(), 0);
+    assert.equal(instance.messages.length, 0);
+    assert.ok(instance.stored.management.logs.some((entry) => entry.code === code));
+    assert.equal(instance.badges.at(-1), "!");
+  }
+});
+
 test("image crop rejects unauthorized, changed, unfocused, invalid, or cancelled selections without capture", async () => {
   const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
   const request = { type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url };

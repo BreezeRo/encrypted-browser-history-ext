@@ -52,7 +52,7 @@ const DIAGNOSTICS = {
   sessionSaved: { level: "info", message: "The native host confirmed an encrypted tab-session append." },
   clipSaved: { level: "info", message: "The native host confirmed an encrypted selected-text append." },
   captureLogUnavailable: { level: "error", message: "The capture was appended, but its local confirmation log could not be saved. Check Management before retrying." },
-  contextMenuFailed: { level: "error", message: "The selected-text menu could not be installed. Reload the extension and check its permissions." },
+  contextMenuFailed: { level: "error", message: "The capture menus could not be installed. Reload the extension and check its permissions." },
   exclusionsUpdated: { level: "info", message: "History domain exclusions were updated. Manual saves are unaffected." },
   archiveSegmentMissing: { level: "error", message: "An archive segment is missing or incorrectly numbered. Restore the complete set outside Edge." },
   archiveRotationLimit: { level: "error", message: "The archive segment numbering limit was reached. Preserve the archives and configure a new installation outside Edge." },
@@ -673,16 +673,22 @@ function imageCropHeartbeat(message, sender) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "save-encrypted-clip", title: "Save encrypted clip", contexts: ["selection"],
-    documentUrlPatterns: ["http://*/*", "https://*/*"]
-  }, () => {
-    if (chrome.runtime.lastError) report("contextMenuFailed").catch(storageFailure);
-  });
+  for (const menu of [
+    { id: "save-encrypted-clip", title: "Save encrypted clip", contexts: ["selection"] },
+    { id: "crop-encrypted-image", title: "Crop encrypted image", contexts: ["page", "image", "selection", "link", "video", "audio"] }
+  ]) {
+    chrome.contextMenus.create({
+      ...menu, documentUrlPatterns: ["http://*/*", "https://*/*"]
+    }, () => {
+      if (chrome.runtime.lastError) report("contextMenuFailed").catch(storageFailure);
+    });
+  }
 });
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId !== "save-encrypted-clip") return;
-  saveClip(info, tab).catch(async (error) => {
+  if (!["save-encrypted-clip", "crop-encrypted-image"].includes(info.menuItemId)) return;
+  const capture = info.menuItemId === "save-encrypted-clip" ? saveClip(info, tab) :
+    ready.then(() => startImageCrop({ tabId: tab?.id, windowId: tab?.windowId, url: info.pageUrl }));
+  capture.catch(async (error) => {
     if (error instanceof NativeRequestError) {
       await report(error.code);
       chrome.action.setBadgeText({ text: "!" });

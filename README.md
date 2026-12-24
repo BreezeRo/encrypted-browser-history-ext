@@ -96,7 +96,7 @@ The clip count in Management starts at zero when introduced; existing clips are 
 
 ## Encrypted image clips
 
-On a regular HTTP(S) page, open the popup and select **Crop encrypted image**. Drag across the visible page, in either direction; press Escape to cancel. Keep the tab and window focused and do not scroll or resize while selecting. A notification and Management diagnostics report success or failure. The selector expires after one minute. InPrivate and browser-internal pages are excluded.
+On a regular HTTP(S) page, choose **Crop encrypted image** from the page's right-click menu or the extension popup. The right-click action also works over images, links, selected text, and media; it starts a visible-tab crop, not a download of the clicked image. Drag across the visible page, in either direction; press Escape to cancel. Keep the tab and window focused and do not scroll or resize while selecting. A notification and Management diagnostics report success or failure; menu-start failures appear in diagnostics and the `!` badge. The selector expires after one minute. InPrivate and browser-internal pages are excluded.
 
 If the selector cannot start, reload the extension and the page, then check that Edge allows the extension to access that site. Some browser-protected pages do not permit extension scripts.
 
