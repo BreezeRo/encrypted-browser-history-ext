@@ -20,7 +20,7 @@ A Windows/Edge extension sends each top-level navigation to a local native host 
    ```
 
    This writes a launcher and host manifest in `%LOCALAPPDATA%\EdgeHistoryPQArchive` and registers the manifest under the current user's `HKCU\Software\Microsoft\Edge\NativeMessagingHosts` registry key. Run it again if the extension ID or project/Node path changes. The launcher paths cannot contain `%`, quotes, or newlines.
-5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon for bookmarks and window snapshots; select **Manage** for settings and diagnostics (also available through extension options). An `!` badge indicates an archiver or management-storage failure; an `OFF` badge indicates paused history capture. `tabs` permits explicit window snapshots to include tab titles and URLs; `contextMenus` and `scripting` permit selection-triggered clips and rechecking the selected frame using `activeTab`. The extension has no browser decryption permission.
+5. Reload the extension after updating its files or permissions, pin it, and navigate to a page. Click its toolbar icon for bookmarks, window snapshots, and image clips; select **Manage** for settings and diagnostics (also available through extension options). An `!` badge indicates an archiver or management-storage failure; an `OFF` badge indicates paused history capture. `tabs` permits explicit window snapshots to include tab titles and URLs; `contextMenus`, `scripting`, and `activeTab` enable selected-text and visible-tab image clips. The extension has no browser decryption permission.
 
 Keep Edge history wipe-on-close enabled and sync disabled. The extension records future top-level navigation commits and History API updates for single-page apps; it does not import existing history. History API events use the `history_state` transition type and can include repeat visits to the same URL. Subframes and fragment-only changes that do not produce a History API update are excluded. InPrivate access is disabled by the manifest, so Edge excludes InPrivate navigation events. Capture uses the navigation event directly, without requiring the tab to remain available for inspection. URLs (including query strings, fragments, and potentially sensitive parameters), visit times, and transition types are included. Browser restrictions can prevent observation of some pages.
 
@@ -40,13 +40,13 @@ Counts span retained segments. When an acknowledgment reports a different file i
 
 Clearing logs or pausing capture does not reset the count unless the archive is also confirmed missing. Clearing extension data resets it without deleting the archive. Interrupted confirmations or local storage failures can cause undercounting; this is not an authoritative archive total.
 
-Management shows history, bookmark, and clip totals separately, with compact capture/timestamp controls and visible diagnostics. Expand **Files & count details** for their archive paths, **Setup checks** for troubleshooting, or **Privacy & reliability** for limitations. The browser-history wipe-on-close/sync-off reminder stays visible.
+Management shows history, bookmark, text clip, and image clip totals separately, with compact capture/timestamp controls and visible diagnostics. Expand **Files & count details** for their archive paths, **Setup checks** for troubleshooting, or **Privacy & reliability** for limitations. The browser-history wipe-on-close/sync-off reminder stays visible.
 
 **Encrypt archive timestamps** is on by default for new installations and previously unset settings; explicitly saved choices are preserved. Visit timestamps are always encrypted; this setting additionally replaces the new record's visible envelope `timestamp` with `null` and includes the actual sealing time as `archiveTimestamp` inside the encrypted payload. The updated reader accepts both forms and returns `archiveTimestamp` for timestamp-encrypted records. Existing records are not rewritten, and requests already sent keep their original setting. Diagnostics, filesystem metadata, record order, and live activity can still reveal timing.
 
 Reload the extension after updating. The installed launcher uses this project's native host directly, so no re-registration is needed when its path is unchanged. Timestamp-encrypted visits use the distinct `visit-private-timestamps` message type: older hosts reject it rather than silently writing visible timestamps. Use the updated reader for archives containing these records.
 
-Only the capture/timestamp settings, plaintext domain exclusion rules, separate history/bookmark/clip counts, reported archive paths/segment identities, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
+Only the capture/timestamp settings, plaintext domain exclusion rules, separate history/bookmark/clip/image counts, reported archive paths/segment identities, and diagnostic timestamps/codes persist in `chrome.storage.local`. No plaintext visit payloads, URLs, raw native error messages, passwords, or keys are stored there. Diagnostics survive ordinary browser restarts but can be removed by extension/browser data clearing; they are not an audit log or proof that all visits were archived. Native failures use fixed, URL-free descriptions. Check the native host/service worker console for deeper troubleshooting.
 
 Diagnostics distinguish unregistered/forbidden native hosts, startup failures, missing or invalid public keys, missing crypto support, permission denial, full disks, busy locks, and incomplete archives. Unknown or older-host failures retain a generic description; raw native error text is never persisted by the extension.
 
@@ -94,11 +94,57 @@ Read clips externally with `node .\native\cli.js read-clips`. Neither selected t
 
 The clip count in Management starts at zero when introduced; existing clips are not reconstructed. It increments only after a confirmed append and successful local tracking, without scanning records. Refreshing Management checks clip archive metadata: confirmed missing or replaced tracked segments reset only this count, normal rotation preserves it, and failed checks leave it unchanged. Interrupted confirmations, extension-data clearing, and same-file truncation have the same limitations as the history counter. If an appended clip's count cannot be verified or saved, diagnostics report the uncertainty; check before retrying.
 
+## Encrypted image clips
+
+On a regular HTTP(S) page, open the popup and select **Crop encrypted image**. Drag across the visible page, in either direction; press Escape to cancel. Keep the tab and window focused and do not scroll or resize while selecting. A notification and Management diagnostics report success or failure. The selector expires after one minute. InPrivate and browser-internal pages are excluded.
+
+If the selector cannot start, reload the extension and the page, then check that Edge allows the extension to access that site. Some browser-protected pages do not permit extension scripts.
+
+The browser briefly captures the **entire visible tab in memory**; only the selected rectangle is cropped and sent to the native host. Neither the screenshot nor the crop is saved as plaintext by the extension. Live page content may change while capturing, and page/browser restrictions or a changed tab, viewport, or scroll position can cause capture to fail. The selection overlay is removed before capturing. Image clips are explicit saves: they work while history is paused and ignore history exclusions.
+
+Images are lossless PNGs, limited to 16 million pixels and 6 MiB minus 4096 bytes; oversized crops are rejected without rescaling or recompression. Each encrypted record includes the PNG, original page URL and title, capture time, and pixel dimensions. The timestamp setting also applies to the envelope. A separate local Image clips counter starts at zero and follows the same confirmed-append, rotation, missing/replaced-file, and failure rules as the text clip counter.
+
+Read externally with `node .\native\cli.js read-images`. Output is JSON Lines with `imageB64` containing the PNG. To extract the first image as a **plaintext file**, explicitly run:
+
+```powershell
+node .\native\cli.js read-images | Out-File -FilePath .\image-records.jsonl -Encoding utf8 -NoClobber
+$record = Get-Content .\image-records.jsonl | Select-Object -First 1 | ConvertFrom-Json
+$bytes = [Convert]::FromBase64String($record.imageB64)
+$file = [System.IO.File]::Open((Join-Path (Get-Location).Path "image.png"), [System.IO.FileMode]::CreateNew)
+try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
+```
+
+Both output files contain plaintext; secure or remove them separately when finished. `CreateNew` refuses to overwrite an existing image. A timed-out save may already be in the archive; no automatic retry is made.
+
+## Separate local image gallery
+
+The gallery is an **external reader**, not an extension page. The extension remains write-only and has no gallery connection, reader keys, password field, or decryption permissions.
+
+```powershell
+node .\native\cli.js gallery
+```
+
+Enter your archive passphrase **in the terminal**. The reader authenticates the image archive, then prints a random loopback URL and a one-time code. Open that URL and enter the code in its login form. Neither the passphrase nor private keys enter the browser; the access code is not placed in a URL. Keep the terminal and code private.
+
+The minimalist gallery shows 12 images per page. Search titles/URLs, sort by newest, oldest, or site, and optionally group by site. Grouping uses the URL hostname; groups can span pages. No source sites are opened or fetched.
+
+Select **Lock & exit**, close/navigate away from the gallery tab, or press **Ctrl+C** in the terminal to stop the reader. It also stops after **5 minutes without gallery navigation** or **30 minutes total**, including time waiting for login. After locking, restart the command and unlock again. Reloading the gallery is not a way to resume a session.
+
+### Isolation and limitations
+
+- The server binds only to `127.0.0.1` on a random port. A single-use random code grants an in-memory authorization token; authenticated fetches and host/origin/fetch-site checks prevent cross-site access. No authentication cookie is used, avoiding cookie sharing across loopback ports. There is no CORS access, embedding, external script, or external network dependency.
+- Responses use `Cache-Control: no-store`, a restrictive content security policy, and no-referrer headers. The page uses no local storage, IndexedDB, service worker, or persistent thumbnail cache. Startup decrypts each complete record to authenticate it and extract metadata, discarding its image data afterward; this can take time for large archives. Only metadata is retained by the reader. Requested images are decrypted again and displayed through temporary blob URLs, revoked when clearing the view, not exported to disk.
+- The reader opens archives read-only and indexes a fixed snapshot of all retained image segments. New captures require restarting the reader. Missing segments, incomplete tails, invalid records, or detected changes fail closed. Do not edit archives while viewing; a simultaneous append can cause startup to fail, in which case wait and retry.
+- **This is not protection against a compromised live browser or computer.** Images, titles, and URLs are plaintext in browser memory while unlocked. Other extensions, screenshots, developer tools, OS paging/crash dumps, browser session machinery, and terminal logging can expose data. No-store and clearing the page cannot guarantee forensic erasure; JavaScript strings and native key objects cannot be reliably zeroized.
+- Prefer a separate browser profile with no untrusted extensions, sync disabled, and history cleared on exit. Pause capture in the collector if using the same profile. The gallery URL can appear in browser history, but contains no code or private image metadata. Saving/downloading images or taking screenshots explicitly creates plaintext outside this protection.
+
+The archive encryption and native append-only collector are unchanged. This optional viewer relaxes the original no-browser-viewing goal only for the external reader.
+
 ## History exclusions
 
 Expand **History exclusions** in Management and enter up to 100 domain names, one per line. A rule matches that hostname and its subdomains, not lookalike suffixes. Names are normalized to lowercase/punycode, and duplicate rules are removed. URLs, paths, ports, and wildcards are rejected.
 
-Exclusions affect future automatic navigation and History API capture only. Explicit bookmarks, snapshots, and clips still work. No excluded-visit log containing a URL is created. Rules themselves are stored in **plaintext local settings**, so they reveal the domains you excluded. Existing encrypted records and Edge's own history are unchanged.
+Exclusions affect future automatic navigation and History API capture only. Explicit bookmarks, snapshots, text clips, and image clips still work. No excluded-visit log containing a URL is created. Rules themselves are stored in **plaintext local settings**, so they reveal the domains you excluded. Existing encrypted records and Edge's own history are unchanged.
 
 ## Retained archive rotation
 
@@ -110,6 +156,7 @@ Each record type has an independent 50 MiB rotation threshold and lock:
 | Bookmarks | `bookmarks.jsonl` | `bookmarks.000001.jsonl`, ... | `read-bookmarks` |
 | Sessions | `sessions.jsonl` | `sessions.000001.jsonl`, ... | `read-sessions` |
 | Clips | `clips.jsonl` | `clips.000001.jsonl`, ... | `read-clips` |
+| Image clips | `image-clips.jsonl` | `image-clips.000001.jsonl`, ... | `read-images` |
 
 Before an append would exceed **50 × 1024 × 1024 bytes**, the host creates the next numbered file under the same record-type lock. A record fitting exactly at the threshold remains in the current file. Records are never split between files. Existing archives, including already-oversized files, are not renamed, rewritten, or removed.
 
@@ -119,7 +166,7 @@ Readers process the original file and every numbered segment in numeric order, u
 
 ## Setup health check
 
-Expand **Setup checks** and select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, all four archive sets, and their locks. It does not write a record, create an archive, unlock private keys, or remove a lock. It examines file metadata and the last byte of each existing segment to check for an incomplete record; it does not decrypt or count records.
+Expand **Setup checks** and select **Run health check** in Management to verify native host connectivity/protocol, compiled X25519/ML-KEM/AES support, recipient public keys, all five archive sets, and their locks. It does not write a record, create an archive, unlock private keys, or remove a lock. It examines file metadata and the last byte of each existing segment to check for an incomplete record; it does not decrypt or count records.
 
 The result is a point-in-time check, not a guarantee of disk capacity, future writes, correct browser privacy settings, or an entirely valid archive. A busy lock can belong to an active writer; do not remove it while hosts are running.
 
@@ -200,7 +247,7 @@ Fresh per-record keys do **not** provide forward secrecy against later compromis
 ## Reliability and security limits
 
 - Immediate sealing minimizes, but cannot eliminate, lost visits: Edge or Windows can terminate the extension or native process before an append completes. Failures are not queued or retried. Very long URLs are rejected. There is no guarantee that a final visit survives browser shutdown.
-- The host serializes writers per record type using an exclusive lock and flushes each append before reporting success. If a host is forcibly killed, the corresponding `archive.lock`, `bookmarks.lock`, `sessions.lock`, or `clips.lock` may remain. Close Edge, ensure all native hosts have exited, and remove only the specific stale lock before resuming. Never remove an active lock.
+- The host serializes writers per record type using an exclusive lock and flushes each append before reporting success. If a host is forcibly killed, the corresponding `archive.lock`, `bookmarks.lock`, `sessions.lock`, `clips.lock`, or `image-clips.lock` may remain. Close Edge, ensure all native hosts have exited, and remove only the specific stale lock before resuming. Never remove an active lock.
 - An incomplete last record stops both reading and subsequent appends. Preserve the archive and restore a valid backup or repair it deliberately before resuming. Make independent backups of the archive and keys.
 - Append-only describes normal host behavior, not enforced access control or tamper-evident logging. An attacker with filesystem access can delete, truncate, reorder, replace, or roll back entire records or key files without necessarily being detected. Records may be appended in a different order than their navigation timestamps.
 - This protects against offline access to a properly protected archive, not live compromise, malicious extensions, a compromised Node installation, or access to the reader while unlocked. Protect the public key and project files against replacement, and restrict Windows account and file access. JavaScript and OpenSSL can retain copies of secrets; buffer clearing is best effort, not guaranteed zeroization.

@@ -10,9 +10,11 @@ const empty = document.getElementById("empty-logs");
 const pageCount = document.getElementById("stored-page-count");
 const bookmarkCount = document.getElementById("stored-bookmark-count");
 const clipCount = document.getElementById("stored-clip-count");
+const imageCount = document.getElementById("stored-image-count");
 const archivePath = document.getElementById("archive-path");
 const bookmarksPath = document.getElementById("bookmarks-path");
 const clipsPath = document.getElementById("clips-path");
+const imagesPath = document.getElementById("images-path");
 const healthButton = document.getElementById("health-check");
 const healthStatus = document.getElementById("health-status");
 const healthChecks = document.getElementById("health-checks");
@@ -23,7 +25,7 @@ const HEALTH_LABELS = {
   crypto: "X25519, ML-KEM-768, and AES-256-GCM",
   publicKeys: "Recipient public keys",
   archive: "All retained archive segments",
-  lock: "History, bookmark, session, and clip locks"
+  lock: "History, bookmark, session, clip, and image locks"
 };
 let busy = false;
 let refreshPending = false;
@@ -47,6 +49,9 @@ async function request(message) {
     if (!Number.isSafeInteger(response.storedClipCount) || response.storedClipCount < 0) {
       throw new Error("Management service returned an invalid clip count. Reload the extension.");
     }
+    if (!Number.isSafeInteger(response.storedImageCount) || response.storedImageCount < 0) {
+      throw new Error("Management service returned an invalid image count. Reload the extension.");
+    }
     if (typeof response.encryptTimestamps !== "boolean") {
       throw new Error("Management service returned an invalid timestamp setting. Reload the extension.");
     }
@@ -61,9 +66,11 @@ async function request(message) {
     pageCount.textContent = response.storedPageCount.toLocaleString();
     bookmarkCount.textContent = response.storedBookmarkCount.toLocaleString();
     clipCount.textContent = response.storedClipCount.toLocaleString();
+    imageCount.textContent = response.storedImageCount.toLocaleString();
     archivePath.textContent = response.archivePath || "Not reported yet.";
     bookmarksPath.textContent = response.bookmarksPath || "Not reported yet.";
     clipsPath.textContent = response.clipsPath || "Not reported yet.";
+    imagesPath.textContent = response.imagesPath || "Not reported yet.";
     capture.checked = response.captureEnabled;
     encryptTimestamps.checked = response.encryptTimestamps;
     if (response.healthCheck) {
@@ -92,7 +99,8 @@ async function request(message) {
     const issues = response.logs.filter((entry) => entry.level !== "info").length;
     status.textContent = `Capture ${response.captureEnabled ? "on" : "paused"}.${issues ? ` ${issues} issue${issues === 1 ? "" : "s"} logged.` : ""}`;
     status.dataset.error = String(issues > 0);
-    const failures = [["History", response.archiveCheck], ["Bookmarks", response.bookmarksCheck], ["Clips", response.clipsCheck]]
+    const failures = [["History", response.archiveCheck], ["Bookmarks", response.bookmarksCheck],
+      ["Clips", response.clipsCheck], ["Images", response.imagesCheck]]
       .filter(([, check]) => check?.ok === false)
       .map(([label, check]) => `${label} check failed: ${check.error}`);
     if (failures.length) {
@@ -119,9 +127,11 @@ async function request(message) {
     pageCount.textContent = "Unavailable";
     bookmarkCount.textContent = "Unavailable";
     clipCount.textContent = "Unavailable";
+    imageCount.textContent = "Unavailable";
     archivePath.textContent = "Unavailable";
     bookmarksPath.textContent = "Unavailable";
     clipsPath.textContent = "Unavailable";
+    imagesPath.textContent = "Unavailable";
     if (message.type === "health-check") {
       healthStatus.textContent = "Health check could not be completed.";
       healthChecks.replaceChildren();

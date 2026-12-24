@@ -6,6 +6,7 @@ const VERSION = "eh-pq-v1";
 const MODE = "X25519+ML-KEM-768/HKDF-SHA-256/AES-256-GCM";
 const INFO = Buffer.from("edge-history-pq-archiver/eh-pq-v1/payload-key", "utf8");
 const MAX_RECORD = 1024 * 1024;
+const MAX_IMAGE_RECORD = 16 * 1024 * 1024;
 const SCRYPT = { N: 131072, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
 
 function b64(value) {
@@ -13,7 +14,7 @@ function b64(value) {
 }
 
 function decode(value, length, name) {
-  if (typeof value !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== "string") {
     throw new Error(`Invalid ${name}`);
   }
   const bytes = Buffer.from(value, "base64");
@@ -126,8 +127,9 @@ function derive(xSecret, mlSecret, salt) {
   }
 }
 
-function seal(visit, publicKeys, encryptTimestamps = false) {
+function seal(visit, publicKeys, encryptTimestamps = false, maxRecord = MAX_RECORD) {
   if (typeof encryptTimestamps !== "boolean") throw new Error("Invalid timestamp encryption setting");
+  if (maxRecord !== MAX_RECORD && maxRecord !== MAX_IMAGE_RECORD) throw new Error("Invalid record size limit");
   const pub = parsePublic(publicKeys);
   const ephemeral = crypto.generateKeyPairSync("x25519");
   const xSecret = crypto.diffieHellman({ privateKey: ephemeral.privateKey, publicKey: pub.x });
@@ -152,7 +154,7 @@ function seal(visit, publicKeys, encryptTimestamps = false) {
     };
     key = derive(xSecret, mlSecret, salt);
     plaintext = Buffer.from(JSON.stringify(encryptTimestamps ? { ...visit, archiveTimestamp } : visit), "utf8");
-    if (plaintext.length > MAX_RECORD / 2) throw new Error("Visit is too large");
+    if (plaintext.length > maxRecord / 2) throw new Error("Record is too large");
     const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
     cipher.setAAD(metadata(record));
     record.ciphertextB64 = b64(Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]));
@@ -165,7 +167,8 @@ function seal(visit, publicKeys, encryptTimestamps = false) {
   }
 }
 
-function open(record, privateKeys) {
+function open(record, privateKeys, maxRecord = MAX_RECORD) {
+  if (maxRecord !== MAX_RECORD && maxRecord !== MAX_IMAGE_RECORD) throw new Error("Invalid record size limit");
   if (!record || record.version !== VERSION || record.mode !== MODE || record.keyId !== privateKeys.keyId ||
       (record.timestamp !== null &&
         (typeof record.timestamp !== "string" || !Number.isFinite(Date.parse(record.timestamp))))) {
@@ -177,7 +180,7 @@ function open(record, privateKeys) {
   const ephemeral = crypto.createPublicKey({ key: decode(record.ephemeralPublicKeyB64, null, "ephemeral key"), type: "spki", format: "der" });
   if (ephemeral.asymmetricKeyType !== "x25519") throw new Error("Invalid ephemeral key");
   const ciphertext = decode(record.ciphertextB64, null, "ciphertext");
-  if (ciphertext.length < 16 || ciphertext.length > MAX_RECORD) throw new Error("Invalid ciphertext");
+  if (ciphertext.length < 16 || ciphertext.length > maxRecord) throw new Error("Invalid ciphertext");
   const xSecret = crypto.diffieHellman({ privateKey: privateKeys.x, publicKey: ephemeral });
   let mlSecret;
   let key;
@@ -203,4 +206,4 @@ function open(record, privateKeys) {
   }
 }
 
-module.exports = { generateKeys, unlockPrivate, seal, open, parsePublic, MAX_RECORD };
+module.exports = { generateKeys, unlockPrivate, seal, open, parsePublic, MAX_RECORD, MAX_IMAGE_RECORD };

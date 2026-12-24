@@ -23,6 +23,7 @@
         <div><output id="stored-page-count" aria-labelledby="history-label" aria-live="polite">...</output><span id="history-label">History pages</span></div>
         <div><output id="stored-bookmark-count" aria-labelledby="bookmark-label" aria-live="polite">...</output><span id="bookmark-label">Bookmarks</span></div>
         <div><output id="stored-clip-count" aria-labelledby="clip-label" aria-live="polite">...</output><span id="clip-label">Clips</span></div>
+        <div><output id="stored-image-count" aria-labelledby="image-label" aria-live="polite">...</output><span id="image-label">Image clips</span></div>
       </div>
       <p class="muted">Confirmed saves only. Older records are not counted.</p>
       <details>
@@ -31,6 +32,7 @@
           <dt>History file</dt><dd id="archive-path">Not reported yet.</dd>
           <dt>Bookmarks file</dt><dd id="bookmarks-path">Not reported yet.</dd>
           <dt>Clips file</dt><dd id="clips-path">Not reported yet.</dd>
+          <dt>Image clips file</dt><dd id="images-path">Not reported yet.</dd>
         </dl>
         <p>Counts span retained segments without scanning records. Repeat saves count separately. Missing or replaced segments reset their count; failed checks do not.</p>
         <p>Every archive rotates before an append would exceed 50 MiB. All segments are retained; there are no deletion controls. Existing oversized files are preserved.</p>

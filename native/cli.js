@@ -7,8 +7,8 @@ const readline = require("node:readline");
 const { Writable } = require("node:stream");
 const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
-const { generateKeys, unlockPrivate, open, MAX_RECORD } = require("./crypto");
-const { appendVisit, appendBookmark, appendCapture, archiveStatus, listArchives, checkArchiveTail, paths } = require("./archive");
+const { generateKeys, unlockPrivate, open, MAX_RECORD, MAX_IMAGE_RECORD } = require("./crypto");
+const { appendVisit, appendBookmark, appendCapture, appendImage, archiveStatus, listArchives, checkArchiveTail, paths } = require("./archive");
 const { healthCheck } = require("./health");
 const { classifyError } = require("./errors");
 
@@ -103,7 +103,7 @@ function nativeHost(dir) {
   let handled = false;
   process.stdin.on("data", async (chunk) => {
     if (handled) return;
-    if (input.length + chunk.length > MAX_RECORD + 4) {
+    if (input.length + chunk.length > MAX_IMAGE_RECORD + 4) {
       handled = true;
       process.stdin.destroy();
       input.fill(0);
@@ -113,7 +113,7 @@ function nativeHost(dir) {
     input = Buffer.concat([input, chunk]);
     if (input.length < 4) return;
     const length = input.readUInt32LE();
-    if (length > MAX_RECORD) {
+    if (length > MAX_IMAGE_RECORD) {
       handled = true;
       process.stdin.destroy();
       input.fill(0);
@@ -130,8 +130,11 @@ function nativeHost(dir) {
       } catch {
         throw new Error("Invalid native message");
       }
-      if (message?.type === "archive-status" || message?.type === "bookmark-status" || message?.type === "clip-status") {
-        const kind = message.type === "clip-status" ? "clips" : message.type === "bookmark-status" ? "bookmarks" : "history";
+      if (length > MAX_RECORD && !["image", "image-private-timestamps"].includes(message?.type)) {
+        throw new Error("Message is too large");
+      }
+      if (["archive-status", "bookmark-status", "clip-status", "image-status"].includes(message?.type)) {
+        const kind = { "archive-status": "history", "bookmark-status": "bookmarks", "clip-status": "clips", "image-status": "images" }[message.type];
         sendResponse({ ok: true, ...archiveStatus(dir, kind) });
       } else if (message?.type === "health-check") {
         sendResponse({ ok: true, ...healthCheck(dir) });
@@ -141,6 +144,8 @@ function nativeHost(dir) {
       } else if (["session", "session-private-timestamps", "clip", "clip-private-timestamps"].includes(message?.type)) {
         const kind = message.type.startsWith("session") ? "session" : "clip";
         sendResponse({ ok: true, ...await appendCapture(dir, message, kind) });
+      } else if (message?.type === "image" || message?.type === "image-private-timestamps") {
+        sendResponse({ ok: true, ...await appendImage(dir, message) });
       } else {
         const result = await appendVisit(dir, message);
         sendResponse({ ok: true, ...result });
@@ -158,19 +163,22 @@ function nativeHost(dir) {
   });
 }
 
-async function readArchive(dir, kind = "history") {
+async function readerKeys(dir) {
   const files = paths(dir);
-  const archives = listArchives(dir, kind);
-  if (!archives.length) throw new Error("No archive exists for this record type");
   const publicKeys = JSON.parse(fs.readFileSync(files.publicKeys, "utf8"));
   const encrypted = JSON.parse(fs.readFileSync(files.privateKeys, "utf8"));
   const passphrase = await secretPrompt("Passphrase: ");
-  let keys;
   try {
-    keys = unlockPrivate(encrypted, publicKeys, passphrase);
+    return unlockPrivate(encrypted, publicKeys, passphrase);
   } finally {
     passphrase.fill(0);
   }
+}
+
+async function readArchive(dir, kind = "history") {
+  const archives = listArchives(dir, kind);
+  if (!archives.length) throw new Error("No archive exists for this record type");
+  const keys = await readerKeys(dir);
   for (const { archivePath } of archives) {
     const fd = fs.openSync(archivePath, "r");
     try {
@@ -186,15 +194,44 @@ async function readArchive(dir, kind = "history") {
       lineNumber++;
       let visit;
       try {
-        if (!line || Buffer.byteLength(line, "utf8") > MAX_RECORD) throw new Error("Invalid record size");
-        visit = open(JSON.parse(line), keys);
-        const expected = { bookmarks: "bookmark", sessions: "session", clips: "clip" }[kind];
+        const maxRecord = kind === "images" ? MAX_IMAGE_RECORD : MAX_RECORD;
+        if (!line || Buffer.byteLength(line, "utf8") > maxRecord) throw new Error("Invalid record size");
+        visit = open(JSON.parse(line), keys, maxRecord);
+        const expected = { bookmarks: "bookmark", sessions: "session", clips: "clip", images: "image" }[kind];
         if (expected ? visit?.kind !== expected : visit?.kind !== undefined) throw new Error("Invalid record type");
       } catch {
         throw new Error(`Cannot authenticate or parse ${path.basename(archivePath)} record ${lineNumber}`);
       }
       if (!process.stdout.write(JSON.stringify(visit) + "\n")) await once(process.stdout, "drain");
     }
+  }
+}
+
+async function gallery(dir) {
+  const { createGallery } = require("./gallery");
+  let keys = await readerKeys(dir);
+  let viewer;
+  try {
+    viewer = await createGallery(dir, keys, { onError: (message) => {
+      process.stderr.write(`${message}\n`);
+      process.exitCode = 1;
+    } });
+  } finally {
+    keys = null;
+  }
+  const stop = () => viewer.close();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  process.stderr.write(`Open ${viewer.url}\nOne-time gallery code: ${viewer.code}\n` +
+    "Keep this terminal private. Lock & exit in the gallery, or press Ctrl+C.\n");
+  viewer.code = null;
+  try {
+    await viewer.closed;
+    process.stderr.write("Gallery locked; server stopped.\n");
+  } finally {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+    await viewer.close();
   }
 }
 
@@ -213,7 +250,9 @@ async function main() {
   else if (command === "read-bookmarks" && process.argv.length === 3) await readArchive(dir, "bookmarks");
   else if (command === "read-sessions" && process.argv.length === 3) await readArchive(dir, "sessions");
   else if (command === "read-clips" && process.argv.length === 3) await readArchive(dir, "clips");
-  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|read-bookmarks|read-sessions|read-clips|doctor>");
+  else if (command === "read-images" && process.argv.length === 3) await readArchive(dir, "images");
+  else if (command === "gallery" && process.argv.length === 3) await gallery(dir);
+  else throw new Error("Usage: node native\\cli.js <init|install EXTENSION_ID|read|read-bookmarks|read-sessions|read-clips|read-images|gallery|doctor>");
 }
 
 if (require.main === module) {

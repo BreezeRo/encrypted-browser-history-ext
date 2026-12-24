@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local encrypted image gallery</title>
+  <link rel="stylesheet" href="/gallery.css">
+  <script src="/gallery.js" defer></script>
+</head>
+<body>
+<main>
+  <header><h1>Image gallery</h1><button id="lock" hidden>Lock &amp; exit</button></header>
+  <p class="muted">Local reader only. Decrypted content is visible to this browser while unlocked.</p>
+  <form id="unlock">
+    <label>One-time code from the terminal<input id="code" type="password" autocomplete="off" required maxlength="64"></label>
+    <button>Open gallery</button>
+  </form>
+  <section id="viewer" hidden>
+    <form id="filters">
+      <label>Search title or URL<input id="search" type="search" maxlength="256" autocomplete="off"></label>
+      <label>Sort<select id="sort"><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="site">Site</option></select></label>
+      <label class="check"><input id="group" type="checkbox">Group by site</label>
+      <button>Apply</button>
+    </form>
+    <p id="count"></p>
+    <div id="images"></div>
+    <nav aria-label="Pages"><button id="previous">Previous</button><span id="page"></span><button id="next">Next</button></nav>
+  </section>
+  <p id="status" role="status">Unlock from the terminal first. The access code is never put in the URL.</p>
+</main>
+</body>
+</html>

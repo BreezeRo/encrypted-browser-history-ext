@@ -11,8 +11,11 @@ function collector({
   deferVisits = false, deferStatus = false, fakeTimers = false, healthResponse, healthError,
   bookmarkStatusResponse, bookmarkStatusError, deferBookmarkStatus = false,
   clipStatusResponse, clipStatusError, deferClipStatus = false,
+  imageStatusResponse, imageStatusError,
   tabs = [], queryError,
   frameResult = [{ frameId: 0, result: { url: "https://example.test/", text: "Selected" } }], frameError,
+  viewportResult = { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 },
+  screenshotError, focused = true,
   tab = { id: 1, url: "https://example.test/", title: "Example page", incognito: false }, tabError
 } = {}) {
   let handler;
@@ -21,6 +24,9 @@ function collector({
   let clipHandler;
   let installedHandler;
   let queriedWindow;
+  let captures = 0;
+  let drawArgs;
+  let windowFocused = focused;
   const menus = [];
   const messages = [];
   const statusMessages = [];
@@ -48,7 +54,13 @@ function collector({
       async query(query) {
         queriedWindow = query.windowId;
         if (queryError) throw new Error(queryError);
+        if (query.active) return [tab];
         return tabs;
+      },
+      async captureVisibleTab() {
+        captures++;
+        if (screenshotError) throw new Error(screenshotError);
+        return "data:image/png;base64,AA==";
       },
       get(_id, callback) {
         if (tabError) chrome.runtime.lastError = { message: tabError };
@@ -56,12 +68,21 @@ function collector({
         delete chrome.runtime.lastError;
       }
     },
+    windows: { async get() { return { focused: windowFocused }; } },
     runtime: {
       id: "test-extension",
       getURL(file) { return `chrome-extension://test-extension/${file}`; },
       onMessage: { addListener(fn) { managementHandler = fn; } },
       onInstalled: { addListener(fn) { installedHandler = fn; } },
       sendNativeMessage(host, message, callback) {
+        if (message.type === "image-status") {
+          if (imageStatusError) chrome.runtime.lastError = { message: imageStatusError };
+          callback(imageStatusResponse !== undefined ? imageStatusResponse : {
+            ok: true, archivePath: "C:\\Archives\\image-clips.jsonl", archiveExists: true, archiveId: "1:2:3"
+          });
+          delete chrome.runtime.lastError;
+          return;
+        }
         if (message.type === "clip-status") {
           if (deferClipStatus) {
             clipStatusCallbacks.push(callback);
@@ -131,8 +152,12 @@ function collector({
       onClicked: { addListener(fn) { clipHandler = fn; } }
     },
     scripting: {
-      async executeScript() {
+      async executeScript(options) {
         if (frameError) throw new Error(frameError);
+        if (options.files) return [{ frameId: 0, documentId: "document-1" }];
+        if (options.func.toString().includes("devicePixelRatio")) {
+          return [{ frameId: 0, documentId: "document-1", result: viewportResult }];
+        }
         return frameResult;
       }
     }
@@ -143,6 +168,18 @@ function collector({
     Date,
     URL,
     TextEncoder,
+    Uint8Array,
+    crypto: { randomUUID: () => "image-token" },
+    fetch: async () => ({ blob: async () => ({}) }),
+    createImageBitmap: async () => ({ width: 200, height: 200, close() {} }),
+    OffscreenCanvas: class {
+      constructor(width, height) { this.width = width; this.height = height; }
+      getContext() { return { drawImage: (...args) => { drawArgs = args.slice(1); } }; }
+      async convertToBlob() {
+        return { type: "image/png", size: 2, arrayBuffer: async () => Uint8Array.from([1, 2]).buffer };
+      }
+    },
+    btoa: (value) => Buffer.from(value, "binary").toString("base64"),
     setTimeout: fakeTimers ? (callback, ms) => {
       const timer = { callback, ms, active: true };
       timers.push(timer);
@@ -157,6 +194,9 @@ function collector({
   return {
     handler, historyHandler, clipHandler, installedHandler, menus, messages, statusMessages, badges, stored, request, timers,
     queriedWindow: () => queriedWindow,
+    setWindowFocused: (value) => { windowFocused = value; },
+    captures: () => captures,
+    drawArgs: () => drawArgs,
     replyVisit: (index, value) => visitCallbacks[index](value),
     replyStatus: (index, value) => statusCallbacks[index](value),
     replyBookmarkStatus: (index, value) => bookmarkStatusCallbacks[index](value),
@@ -169,7 +209,11 @@ function collector({
         }
       }
     },
-    popupRequest: (message) => request(message, "popup.html")
+    popupRequest: (message) => request(message, "popup.html"),
+    imageRequest: (message, sender = {}) => new Promise((resolve) => managementHandler(message, {
+      id: chrome.runtime.id, url: "https://example.test/", frameId: 0,
+      documentId: "document-1", tab: { id: 1 }, ...sender
+    }, resolve))
   };
 }
 
@@ -947,6 +991,148 @@ test("a clip status timeout preserves its count and ignores a late missing-file 
   await new Promise(setImmediate);
   assert.equal(stored.management.storedClipCount, 5);
   assert.equal(stored.management.clipsId, "1:2:3");
+});
+
+test("image selection captures only the requested viewport rectangle and persists a separate count", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Private image", incognito: false };
+  const stored = { management: { captureEnabled: false, storedPageCount: 2, storedClipCount: 4, logs: [] } };
+  const instance = collector({ stored, tab, fakeTimers: true });
+  assert.equal((await instance.popupRequest({ type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url })).ok, true);
+  const registered = await instance.imageRequest({ type: "image-crop-register" });
+  assert.equal(registered.ok, true);
+  const result = await instance.imageRequest({ type: "image-crop-complete", token: registered.token, selection: {
+    x: 10, y: 20, width: 30, height: 40,
+    viewport: { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 }
+  } });
+  assert.equal(result.ok, true);
+  assert.equal(instance.captures(), 1);
+  assert.deepEqual(instance.drawArgs(), [20, 40, 60, 80, 0, 0, 60, 80]);
+  const sent = instance.messages[0].message;
+  assert.equal(sent.type, "image-private-timestamps");
+  assert.equal(sent.image.width, 60);
+  assert.equal(sent.image.height, 80);
+  assert.equal(sent.image.imageB64, "AQI=");
+  assert.equal(stored.management.storedImageCount, 1);
+  assert.equal(stored.management.storedClipCount, 4);
+  assert.equal(stored.management.storedPageCount, 2);
+  assert.ok(stored.management.logs.some((entry) => entry.code === "imageSaved"));
+  assert.ok(!JSON.stringify(stored).includes("Private image"));
+  assert.ok(!JSON.stringify(stored).includes("AQI="));
+  assert.equal((await instance.imageRequest({ type: "image-crop-complete", token: registered.token, selection: null })).ok, false);
+  const restarted = collector({ stored, tab });
+  assert.equal((await restarted.request({ type: "get-state" })).storedImageCount, 1);
+  assert.equal((await restarted.request({ type: "clear-logs" })).storedImageCount, 1);
+});
+
+test("image crop rejects unauthorized, changed, unfocused, invalid, or cancelled selections without capture", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
+  const request = { type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url };
+  const rect = { x: 1, y: 2, width: 4, height: 6, viewport: { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 } };
+  const unfocused = collector({ tab, focused: false, fakeTimers: true });
+  assert.equal((await unfocused.popupRequest(request)).ok, true);
+  const unfocusedToken = (await unfocused.imageRequest({ type: "image-crop-register" })).token;
+  assert.equal((await unfocused.imageRequest({ type: "image-crop-complete", token: unfocusedToken, selection: rect })).ok, false);
+  assert.equal(unfocused.captures(), 0);
+  assert.equal((await unfocused.popupRequest(request)).ok, true);
+  const refocusedToken = (await unfocused.imageRequest({ type: "image-crop-register" })).token;
+  unfocused.setWindowFocused(true);
+  assert.equal((await unfocused.imageRequest({ type: "image-crop-complete", token: refocusedToken, selection: rect })).ok, true);
+  assert.equal(unfocused.captures(), 1);
+  const instance = collector({ tab, fakeTimers: true });
+  assert.equal((await instance.imageRequest({ type: "image-crop-register" })).ok, false);
+  assert.equal((await instance.popupRequest(request)).ok, true);
+  assert.equal((await instance.imageRequest({ type: "image-crop-register" }, { frameId: 1 })).ok, false);
+  const registered = await instance.imageRequest({ type: "image-crop-register" });
+  assert.equal((await instance.imageRequest({ type: "image-crop-complete", token: "wrong", selection: rect })).ok, false);
+  assert.equal((await instance.imageRequest({ type: "image-crop-complete", token: registered.token, selection: null })).ok, true);
+  assert.equal(instance.captures(), 0);
+  const invalid = collector({ tab, fakeTimers: true });
+  await invalid.popupRequest(request);
+  const token = (await invalid.imageRequest({ type: "image-crop-register" })).token;
+  assert.equal((await invalid.imageRequest({ type: "image-crop-complete", token, selection: { ...rect, x: 99 } })).ok, false);
+  assert.equal(invalid.captures(), 0);
+  const changed = collector({ tab, fakeTimers: true, viewportResult: { ...rect.viewport, scrollY: 5 } });
+  await changed.popupRequest(request);
+  const changedToken = (await changed.imageRequest({ type: "image-crop-register" })).token;
+  assert.equal((await changed.imageRequest({ type: "image-crop-complete", token: changedToken, selection: rect })).ok, false);
+  assert.equal(changed.captures(), 0);
+});
+
+test("image selector injection failures report a safe actionable error", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
+  const instance = collector({ tab, fakeTimers: true, frameError: "Cannot access https://example.test/private" });
+  const result = await instance.popupRequest({ type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Allow this extension to access the site/);
+  assert.ok(!result.error.includes("example.test"));
+  await new Promise(setImmediate);
+  assert.ok(instance.stored.management.logs.some((entry) => entry.code === "imageSelectorUnavailable"));
+  assert.equal(instance.captures(), 0);
+});
+
+test("image count resets on missing files but remains unchanged on failed status and capture", async () => {
+  const stored = { management: { captureEnabled: true, storedImageCount: 5, imagesId: "1:2:3", storedClipCount: 4, logs: [] } };
+  const failed = collector({ stored, imageStatusError: "Native host unavailable" });
+  const unavailable = await failed.request({ type: "get-state" });
+  assert.equal(unavailable.imagesCheck.ok, false);
+  assert.equal(unavailable.storedImageCount, 5);
+  const missing = collector({ stored, imageStatusResponse: {
+    ok: true, archivePath: "C:\\Archives\\image-clips.jsonl", archiveExists: false, archiveId: null
+  } });
+  const result = await missing.request({ type: "get-state" });
+  assert.equal(result.storedImageCount, 0);
+  assert.equal(result.storedClipCount, 4);
+  assert.ok(stored.management.logs.some((entry) => entry.code === "imagesMissing"));
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
+  const failedCapture = collector({ tab, fakeTimers: true, screenshotError: "Capture denied" });
+  await failedCapture.popupRequest({ type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url });
+  const token = (await failedCapture.imageRequest({ type: "image-crop-register" })).token;
+  const capture = await failedCapture.imageRequest({ type: "image-crop-complete", token, selection: {
+    x: 1, y: 2, width: 4, height: 6, viewport: { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 }
+  } });
+  assert.equal(capture.ok, false);
+  await new Promise(setImmediate);
+  assert.equal(failedCapture.messages.length, 0);
+  assert.equal(failedCapture.stored.management.storedImageCount, 0);
+});
+
+test("image counts survive rotation and reject stale save confirmations", async () => {
+  const tab = { id: 1, windowId: 7, active: true, url: "https://example.test/", title: "Title", incognito: false };
+  const start = { type: "start-image-crop", tabId: 1, windowId: 7, url: tab.url };
+  const selection = { x: 1, y: 2, width: 4, height: 6, viewport: { width: 100, height: 100, scrollX: 0, scrollY: 0, dpr: 1 } };
+  const stored = { management: { captureEnabled: true, storedImageCount: 5, imagesId: "1:2:3", logs: [] } };
+  const instance = collector({ stored, tab, deferVisits: true, fakeTimers: true, imageStatusResponse: {
+    ok: true, archivePath: "C:\\Archives\\image-clips.000001.jsonl", archiveExists: true,
+    archiveId: "1:8:9", archiveIds: ["1:2:3", "1:8:9"], archiveGap: false
+  } });
+  async function beginCapture(target) {
+    assert.equal((await target.popupRequest(start)).ok, true);
+    const token = (await target.imageRequest({ type: "image-crop-register" })).token;
+    return target.imageRequest({ type: "image-crop-complete", token, selection });
+  }
+  const first = beginCapture(instance);
+  await new Promise(setImmediate);
+  const second = beginCapture(instance);
+  await new Promise(setImmediate);
+  instance.replyVisit(1, { ok: true, archivePath: "C:\\Archives\\image-clips.000001.jsonl", archiveId: "1:8:9", archiveCreated: true });
+  assert.equal((await second).ok, true);
+  instance.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\image-clips.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  assert.equal((await first).ok, true);
+  assert.equal(stored.management.storedImageCount, 7);
+  assert.equal(stored.management.imagesPath, "C:\\Archives\\image-clips.000001.jsonl");
+  assert.deepEqual(stored.management.imagesIds, ["1:2:3", "1:8:9"]);
+
+  const stale = collector({ tab, deferVisits: true, fakeTimers: true,
+    stored: { management: { captureEnabled: true, storedImageCount: 3, imagesId: "1:8:9", logs: [] } },
+    imageStatusResponse: { ok: true, archivePath: "C:\\Archives\\image-clips.jsonl", archiveExists: true, archiveId: "1:8:9" } });
+  const pending = beginCapture(stale);
+  await new Promise(setImmediate);
+  stale.replyVisit(0, { ok: true, archivePath: "C:\\Archives\\image-clips.jsonl", archiveId: "1:2:3", archiveCreated: false });
+  assert.equal((await pending).ok, false);
+  await new Promise(setImmediate);
+  assert.equal(stale.stored.management.storedImageCount, 3);
+  assert.ok(stale.stored.management.logs.some((entry) => entry.code === "imageCountUnavailable"));
+  assert.ok(!stale.stored.management.logs.some((entry) => entry.code === "imageSaved"));
 });
 
 test("clip capture rejects empty, oversized, private, changed, and non-HTTP selections and reports uncertain timeouts", async () => {

@@ -8,6 +8,7 @@ const timestampMode = document.getElementById("timestamp-mode");
 const bookmarksPath = document.getElementById("bookmarks-path");
 const bookmarkCount = document.getElementById("stored-bookmark-count");
 const snapshot = document.getElementById("save-session");
+const cropImage = document.getElementById("crop-image");
 const capturePath = document.getElementById("capture-path");
 let currentTab;
 let busy = false;
@@ -19,6 +20,7 @@ let snapshotDone = false;
 function updateButtons() {
   title.disabled = save.disabled = busy || bookmarkDone || !bookmarkEligible;
   snapshot.disabled = busy || snapshotDone || snapshotWindow === null;
+  cropImage.disabled = busy || !bookmarkEligible || !Number.isInteger(currentTab?.windowId);
 }
 
 function showError(message) {
@@ -128,6 +130,26 @@ snapshot.addEventListener("click", async () => {
   } finally {
     busy = false;
     if (!retryAllowed) snapshotDone = true;
+    updateButtons();
+  }
+});
+
+cropImage.addEventListener("click", async () => {
+  if (busy || cropImage.disabled || !currentTab) return;
+  busy = true;
+  updateButtons();
+  status.textContent = "Starting image selection...";
+  status.dataset.error = "false";
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "start-image-crop", tabId: currentTab.id, windowId: currentTab.windowId, url: currentTab.url
+    });
+    if (!response?.ok) throw new Error(response?.error || "Could not start image selection.");
+    window.close();
+  } catch (error) {
+    showError(`Could not start image selection: ${error.message}`);
+  } finally {
+    busy = false;
     updateButtons();
   }
 });

@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { generateKeys, unlockPrivate, seal, open } = require("../native/crypto");
-const { appendVisit, archiveStatus, paths, ROTATION_BYTES, validateCapture } = require("../native/archive");
+const { appendVisit, archiveStatus, paths, ROTATION_BYTES, validateCapture, validateImage, MAX_IMAGE_BYTES } = require("../native/archive");
 
 const passphrase = Buffer.from("a test passphrase with sufficient length");
 const visit = {
@@ -83,6 +83,7 @@ test("seals and opens a visit; rejects wrong passphrases and altered authenticat
   assert.deepEqual(open(first, privateKeys), visit);
   assert.notEqual(first.saltB64, second.saltB64);
   assert.notEqual(first.ivB64, second.ivB64);
+  assert.throws(() => open({ ...first, ciphertextB64: first.ciphertextB64 + "\n" }, privateKeys));
   assert.throws(() => unlockPrivate(keys.privateKeys, keys.publicKeys, Buffer.from("wrong passphrase")));
   assert.throws(() => open({ ...first, timestamp: "2020-01-01T00:00:00.000Z" }, privateKeys));
   const bytes = Buffer.from(first.ciphertextB64, "base64");
@@ -477,7 +478,7 @@ test("incomplete full tails are not bypassed by rotation", { timeout: 15000 }, a
   assert.equal(fs.statSync(paths(dir).archive).size, ROTATION_BYTES);
 });
 
-test("all four archive kinds rotate at the configured threshold", { timeout: 30000 }, async (t) => {
+test("all five archive kinds rotate at the configured threshold", { timeout: 30000 }, async (t) => {
   const root = tempDirectory(t);
   const dir = path.join(root, "EdgeHistoryPQArchive");
   fs.mkdirSync(dir);
@@ -486,9 +487,11 @@ test("all four archive kinds rotate at the configured threshold", { timeout: 300
     { type: "visit", visit },
     { type: "bookmark", bookmark: { timestamp: visit.timestamp, url: visit.url, title: "Title" } },
     { type: "session", session: { timestamp: visit.timestamp, tabs: [{ url: visit.url, title: "Title", index: 0, pinned: false }] } },
-    { type: "clip", clip: { timestamp: visit.timestamp, url: visit.url, pageUrl: visit.url, title: "Title", text: "Text" } }
+    { type: "clip", clip: { timestamp: visit.timestamp, url: visit.url, pageUrl: visit.url, title: "Title", text: "Text" } },
+    { type: "image", image: { timestamp: visit.timestamp, url: visit.url, title: "Title", width: 1, height: 1,
+      imageB64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" } }
   ];
-  for (const [index, name] of ["archive", "bookmarks", "sessions", "clips"].entries()) {
+  for (const [index, name] of ["archive", "bookmarks", "sessions", "clips", "image-clips"].entries()) {
     const original = path.join(dir, `${name}.jsonl`);
     const fd = fs.openSync(original, "wx");
     try {
@@ -503,7 +506,7 @@ test("all four archive kinds rotate at the configured threshold", { timeout: 300
     assert.equal(response.archiveCreated, true);
     assert.equal(fs.statSync(original).size, ROTATION_BYTES);
     const payload = open(JSON.parse(fs.readFileSync(response.archivePath, "utf8")), privateKeys);
-    assert.equal(payload.kind, index === 0 ? undefined : ["", "bookmark", "session", "clip"][index]);
+    assert.equal(payload.kind, index === 0 ? undefined : ["", "bookmark", "session", "clip", "image"][index]);
   }
 });
 
@@ -525,4 +528,86 @@ test("readers include rotated history and bookmark records in order", { timeout:
     const records = result.output.toString().trimEnd().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(records.map((record) => record.timestamp), ["2026-01-01T00:00:00.000Z", "2026-02-01T00:00:00.000Z"]);
   }
+});
+
+test("native image archive seals PNG payloads, reports status, and reads them externally", { timeout: 15000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const image = { timestamp: visit.timestamp, url: visit.url, title: "Private image", width: 1, height: 1, imageB64: png.toString("base64") };
+  const absent = await nativeMessage(root, { type: "image-status" });
+  assert.equal(absent.archiveExists, false);
+  assert.equal(absent.archivePath, paths(dir).images);
+  assert.equal(fs.existsSync(paths(dir).images), false);
+  const result = await nativeMessage(root, { type: "image-private-timestamps", image });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.archivePath, paths(dir).images);
+  const status = await nativeMessage(root, { type: "image-status" });
+  assert.equal(status.archiveId, result.archiveId);
+  const archive = fs.readFileSync(paths(dir).images, "utf8");
+  assert.ok(!archive.includes(image.url));
+  assert.ok(!archive.includes(image.title));
+  assert.ok(!archive.includes(image.imageB64));
+  assert.ok(!archive.includes(image.timestamp));
+  assert.equal(JSON.parse(archive).timestamp, null);
+  const read = await readCommand(root, "read-images");
+  assert.equal(read.code, 0, read.errors.toString());
+  const { archiveTimestamp, ...decrypted } = JSON.parse(read.output);
+  assert.deepEqual(decrypted, { kind: "image", ...image, mimeType: "image/png" });
+  assert.ok(Number.isFinite(Date.parse(archiveTimestamp)));
+  assert.deepEqual(Buffer.from(decrypted.imageB64, "base64"), png);
+  assert.equal(fs.existsSync(paths(dir).clips), false);
+});
+
+test("image validation rejects invalid dimensions, format, oversized data, and private URLs", () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const image = { timestamp: visit.timestamp, url: visit.url, title: "Title", width: 1, height: 1, imageB64: png.toString("base64") };
+  assert.equal(validateImage({ type: "image", image }).mimeType, "image/png");
+  for (const invalid of [
+    { ...image, width: 2 },
+    { ...image, url: "file:///private" },
+    { ...image, imageB64: "bm90IGEgcG5n" },
+    { ...image, imageB64: image.imageB64 + "\n" },
+    { ...image, imageB64: image.imageB64.replace(/=+$/, "") },
+    { ...image, imageB64: "A".repeat(Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4) },
+    { ...image, width: 5000, height: 5000 }
+  ]) {
+    assert.throws(() => validateImage({ type: "image", image: invalid }), (error) => error.code === "imageInvalid");
+  }
+});
+
+test("maximum-size PNG image records survive native append and reader limits", { timeout: 30000 }, async (t) => {
+  const root = tempDirectory(t);
+  const dir = path.join(root, "EdgeHistoryPQArchive");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(paths(dir).publicKeys, JSON.stringify(keys.publicKeys));
+  fs.writeFileSync(paths(dir).privateKeys, JSON.stringify(keys.privateKeys));
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const text = Buffer.alloc(MAX_IMAGE_BYTES - png.length - 12, 65);
+  text.write("comment\0");
+  const chunk = Buffer.alloc(12 + text.length);
+  chunk.writeUInt32BE(text.length);
+  chunk.write("tEXt", 4);
+  text.copy(chunk, 8);
+  let crc = 0xffffffff;
+  for (const byte of chunk.subarray(4, -4)) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  chunk.writeUInt32BE((crc ^ 0xffffffff) >>> 0, chunk.length - 4);
+  const large = Buffer.concat([png.subarray(0, 33), chunk, png.subarray(33)]);
+  assert.equal(large.length, MAX_IMAGE_BYTES);
+  const image = { timestamp: visit.timestamp, url: visit.url, title: "Title", width: 1, height: 1, imageB64: large.toString("base64") };
+  const tooLarge = { ...image, imageB64: Buffer.concat([large, Buffer.alloc(1)]).toString("base64") };
+  assert.equal(tooLarge.imageB64.length, image.imageB64.length);
+  assert.throws(() => validateImage({ type: "image", image: tooLarge }), (error) => error.code === "imageInvalid");
+  const result = await nativeMessage(root, { type: "image", image });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(fs.statSync(paths(dir).images).size > 1024 * 1024);
+  const read = await readCommand(root, "read-images");
+  assert.equal(read.code, 0, read.errors.toString());
+  assert.equal(JSON.parse(read.output).imageB64, image.imageB64);
 });

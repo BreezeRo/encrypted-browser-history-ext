@@ -10,6 +10,8 @@ sessions*.jsonl
 sessions.lock
 clips*.jsonl
 clips.lock
+image-clips*.jsonl
+image-clips.lock
 private-keys.json
 public-keys.json
 host.cmd

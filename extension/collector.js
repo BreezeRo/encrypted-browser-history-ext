@@ -35,6 +35,13 @@ const DIAGNOSTICS = {
   clipsMissing: { level: "warning", message: "The clips archive is missing. The clip counter was reset." },
   clipsRecreated: { level: "warning", message: "The clips archive was recreated or replaced. Its counter now tracks the current file." },
   clipCountUnavailable: { level: "error", message: "The clip was appended, but its current archive or local count could not be verified. Open Management before retrying." },
+  imagesMissing: { level: "warning", message: "The image clips archive is missing. The image counter was reset." },
+  imagesRecreated: { level: "warning", message: "The image clips archive was recreated or replaced. Its counter now tracks the current file." },
+  imageCountUnavailable: { level: "error", message: "The image was appended, but its current archive or local count could not be verified. Open Management before retrying." },
+  imageInvalid: { level: "error", message: "The image clip is invalid or too large. Select a smaller area (maximum 16 million pixels and approximately 6 MiB PNG)." },
+  imageCaptureFailed: { level: "error", message: "Could not capture the selected tab. Keep the same tab visible and try again." },
+  imageSelectorUnavailable: { level: "error", message: "The selector could not be injected. Allow this extension to access the site, then reload the extension and page. Some pages block extensions." },
+  imageSaved: { level: "info", message: "The native host confirmed an encrypted image clip append." },
   sessionInvalid: { level: "error", message: "Save 1-200 regular HTTP(S) tabs, with titles of at most 4096 UTF-8 bytes and a combined payload below 512 KiB." },
   sessionTabsUnavailable: { level: "error", message: "Could not inspect the selected window. No session was saved." },
   clipInvalid: { level: "error", message: "Select nonempty text of at most 256 KiB on a regular HTTP(S) page. The complete clip must fit below 512 KiB." },
@@ -51,10 +58,13 @@ const DIAGNOSTICS = {
 const ARCHIVES = {
   history: { count: "storedPageCount", path: "archivePath", id: "archiveId", ids: "archiveIds", request: "archive-status", missing: "archiveMissing", recreated: "archiveRecreated" },
   bookmarks: { count: "storedBookmarkCount", path: "bookmarksPath", id: "bookmarksId", ids: "bookmarksIds", request: "bookmark-status", missing: "bookmarksMissing", recreated: "bookmarksRecreated" },
-  clips: { count: "storedClipCount", path: "clipsPath", id: "clipsId", ids: "clipsIds", request: "clip-status", missing: "clipsMissing", recreated: "clipsRecreated" }
+  clips: { count: "storedClipCount", path: "clipsPath", id: "clipsId", ids: "clipsIds", request: "clip-status", missing: "clipsMissing", recreated: "clipsRecreated" },
+  images: { count: "storedImageCount", path: "imagesPath", id: "imagesId", ids: "imagesIds", request: "image-status", missing: "imagesMissing", recreated: "imagesRecreated" }
 };
 let state;
 let updates = Promise.resolve();
+const imageSelections = new Map();
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024 - 4096;
 class NativeRequestError extends Error {
   constructor(code) {
     super(DIAGNOSTICS[code].message);
@@ -177,6 +187,7 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       storedPageCount: 0, archivePath: null, archiveId: null, archiveIds: [],
       storedBookmarkCount: 0, bookmarksPath: null, bookmarksId: null, bookmarksIds: [],
       storedClipCount: 0, clipsPath: null, clipsId: null, clipsIds: [],
+      storedImageCount: 0, imagesPath: null, imagesId: null, imagesIds: [],
       exclusionDomains: [], logs: []
     };
   } else {
@@ -189,6 +200,8 @@ const ready = chrome.storage.local.get("management").then((stored) => {
           (!Number.isSafeInteger(saved.storedBookmarkCount) || saved.storedBookmarkCount < 0)) ||
         (saved.storedClipCount !== undefined &&
           (!Number.isSafeInteger(saved.storedClipCount) || saved.storedClipCount < 0)) ||
+        (saved.storedImageCount !== undefined &&
+          (!Number.isSafeInteger(saved.storedImageCount) || saved.storedImageCount < 0)) ||
         (saved.archivePath !== undefined && saved.archivePath !== null &&
           (typeof saved.archivePath !== "string" || !saved.archivePath || saved.archivePath.length > 32767)) ||
         (saved.archiveId !== undefined && saved.archiveId !== null &&
@@ -201,12 +214,18 @@ const ready = chrome.storage.local.get("management").then((stored) => {
           (typeof saved.clipsPath !== "string" || !saved.clipsPath || saved.clipsPath.length > 32767)) ||
         (saved.clipsId !== undefined && saved.clipsId !== null &&
           (typeof saved.clipsId !== "string" || !/^\d+:\d+:\d+$/.test(saved.clipsId))) ||
+        (saved.imagesPath !== undefined && saved.imagesPath !== null &&
+          (typeof saved.imagesPath !== "string" || !saved.imagesPath || saved.imagesPath.length > 32767)) ||
+        (saved.imagesId !== undefined && saved.imagesId !== null &&
+          (typeof saved.imagesId !== "string" || !/^\d+:\d+:\d+$/.test(saved.imagesId))) ||
         (saved.archiveIds !== undefined && (!validIds(saved.archiveIds) ||
           (saved.archiveIds.at(-1) ?? null) !== (saved.archiveId ?? null))) ||
         (saved.bookmarksIds !== undefined && (!validIds(saved.bookmarksIds) ||
           (saved.bookmarksIds.at(-1) ?? null) !== (saved.bookmarksId ?? null))) ||
         (saved.clipsIds !== undefined && (!validIds(saved.clipsIds) ||
           (saved.clipsIds.at(-1) ?? null) !== (saved.clipsId ?? null))) ||
+        (saved.imagesIds !== undefined && (!validIds(saved.imagesIds) ||
+          (saved.imagesIds.at(-1) ?? null) !== (saved.imagesId ?? null))) ||
         !Array.isArray(saved.logs) ||
         saved.logs.length > 100 || saved.logs.some((entry) =>
           !entry || typeof entry.code !== "string" || !Object.hasOwn(DIAGNOSTICS, entry.code) ||
@@ -229,6 +248,10 @@ const ready = chrome.storage.local.get("management").then((stored) => {
       clipsPath: saved.clipsPath ?? null,
       clipsId: saved.clipsId ?? null,
       clipsIds: saved.clipsIds ?? (saved.clipsId ? [saved.clipsId] : []),
+      storedImageCount: saved.storedImageCount ?? 0,
+      imagesPath: saved.imagesPath ?? null,
+      imagesId: saved.imagesId ?? null,
+      imagesIds: saved.imagesIds ?? (saved.imagesId ? [saved.imagesId] : []),
       exclusionDomains: saved.exclusionDomains === undefined ? [] : normalizeDomains(saved.exclusionDomains),
       logs: saved.logs.map(({ timestamp, code }) => ({ timestamp, code }))
     };
@@ -469,6 +492,171 @@ async function saveClip(info, tab) {
   chrome.action.setTitle({ title: `Encrypted clip append confirmed${state.captureEnabled ? "" : " - history capture paused"} - open Management for diagnostics` });
 }
 
+async function selectedTab(tabId, windowId, url, requireFocus = true) {
+  const tab = await bookmarkTab(tabId);
+  if (tab.incognito || !tab.active || tab.windowId !== windowId || tab.url !== url) {
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  const [active] = await chrome.tabs.query({ active: true, windowId });
+  if (!active || active.id !== tabId) throw new NativeRequestError("imageCaptureFailed");
+  if (requireFocus && !(await chrome.windows.get(windowId)).focused) throw new NativeRequestError("imageCaptureFailed");
+  return tab;
+}
+
+async function startImageCrop(message) {
+  if (!Number.isInteger(message.tabId) || !Number.isInteger(message.windowId) ||
+      typeof message.url !== "string" || !/^https?:\/\//i.test(message.url)) {
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  const previous = imageSelections.get(message.tabId);
+  if (previous && previous.expires > Date.now()) throw new NativeRequestError("imageCaptureFailed");
+  try {
+    // The popup can temporarily take focus; capture still requires a focused window.
+    await selectedTab(message.tabId, message.windowId, message.url, false);
+  } catch (error) {
+    if (error instanceof NativeRequestError) throw error;
+    console.error("Could not verify the selected tab:", error);
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  if (imageSelections.get(message.tabId)?.expires > Date.now()) throw new NativeRequestError("imageCaptureFailed");
+  const selection = { windowId: message.windowId, url: message.url, token: crypto.randomUUID(),
+    expires: Date.now() + 60000, documentId: null, injectedDocumentId: null };
+  imageSelections.set(message.tabId, selection);
+  try {
+    const results = await chrome.scripting.executeScript({ target: { tabId: message.tabId }, files: ["crop-selector.js"] });
+    if (!Array.isArray(results) || results.length !== 1 || typeof results[0].documentId !== "string" ||
+        (selection.documentId !== null && selection.documentId !== results[0].documentId)) {
+      throw new Error("Image selector did not start in the expected document");
+    }
+    selection.injectedDocumentId = results[0].documentId;
+    setTimeout(() => {
+      if (imageSelections.get(message.tabId) === selection) imageSelections.delete(message.tabId);
+    }, 60000);
+  } catch (error) {
+    imageSelections.delete(message.tabId);
+    console.error("Could not start image selection:", error);
+    throw new NativeRequestError("imageSelectorUnavailable");
+  }
+  return { ok: true };
+}
+
+function registerImageCrop(sender) {
+  const pending = imageSelections.get(sender.tab?.id);
+  if (!pending || pending.expires <= Date.now() || pending.documentId !== null ||
+      sender.frameId !== 0 || !sender.documentId || sender.url !== pending.url ||
+      (pending.injectedDocumentId !== null && sender.documentId !== pending.injectedDocumentId)) {
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  pending.documentId = sender.documentId;
+  return { ok: true, token: pending.token };
+}
+
+async function captureViewport(tabId, pending, rect) {
+  if (!rect || !rect.viewport || ![rect.x, rect.y, rect.width, rect.height, rect.viewport.width,
+    rect.viewport.height, rect.viewport.scrollX, rect.viewport.scrollY, rect.viewport.dpr].every(Number.isFinite) ||
+      rect.x < 0 || rect.y < 0 || rect.width < 2 || rect.height < 2 ||
+      rect.viewport.width <= 0 || rect.viewport.height <= 0 || rect.viewport.dpr <= 0 ||
+      rect.x + rect.width > rect.viewport.width || rect.y + rect.height > rect.viewport.height) {
+    throw new NativeRequestError("imageInvalid");
+  }
+  async function checkViewport() {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: () => ({ width: innerWidth, height: innerHeight, scrollX, scrollY, dpr: devicePixelRatio })
+    });
+    const current = results?.[0];
+    if (!Array.isArray(results) || results.length !== 1 || current.documentId !== pending.documentId ||
+        !current.result || Object.keys(rect.viewport).some((key) => current.result[key] !== rect.viewport[key])) {
+      throw new NativeRequestError("imageCaptureFailed");
+    }
+  }
+  try {
+    const tab = await selectedTab(tabId, pending.windowId, pending.url);
+    await checkViewport();
+    const screenshot = await chrome.tabs.captureVisibleTab(pending.windowId, { format: "png" });
+    await selectedTab(tabId, pending.windowId, pending.url);
+    await checkViewport();
+    if (typeof screenshot !== "string" || !screenshot.startsWith("data:image/png;base64,")) {
+      throw new NativeRequestError("imageCaptureFailed");
+    }
+    const bitmap = await createImageBitmap(await (await fetch(screenshot)).blob());
+    try {
+      const left = Math.floor(rect.x * bitmap.width / rect.viewport.width);
+      const top = Math.floor(rect.y * bitmap.height / rect.viewport.height);
+      const right = Math.ceil((rect.x + rect.width) * bitmap.width / rect.viewport.width);
+      const bottom = Math.ceil((rect.y + rect.height) * bitmap.height / rect.viewport.height);
+      const width = right - left;
+      const height = bottom - top;
+      if (width < 1 || height < 1 || right > bitmap.width || bottom > bitmap.height ||
+          width * height > 16000000) throw new NativeRequestError("imageInvalid");
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext("2d");
+      if (!context) throw new NativeRequestError("imageCaptureFailed");
+      context.drawImage(bitmap, left, top, width, height, 0, 0, width, height);
+      const blob = await canvas.convertToBlob({ type: "image/png" });
+      if (blob.type !== "image/png" || blob.size > MAX_IMAGE_BYTES) throw new NativeRequestError("imageInvalid");
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 32768) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+      }
+      const imageB64 = btoa(binary);
+      bytes.fill(0);
+      const image = { timestamp: new Date().toISOString(), url: tab.url, title: tab.title || tab.url,
+        width, height, imageB64 };
+      if (new TextEncoder().encode(JSON.stringify(image)).length > 8 * 1024 * 1024 - 128) {
+        throw new NativeRequestError("imageInvalid");
+      }
+      return image;
+    } finally {
+      bitmap.close();
+    }
+  } catch (error) {
+    if (error instanceof NativeRequestError) throw error;
+    console.error("Image capture failed:", error);
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+}
+
+async function completeImageCrop(message, sender) {
+  const pending = imageSelections.get(sender.tab?.id);
+  if (!pending || pending.expires <= Date.now() || pending.token !== message.token ||
+      sender.frameId !== 0 || sender.documentId !== pending.documentId || sender.url !== pending.url) {
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  imageSelections.delete(sender.tab.id);
+  if (message.selection === null) return { ok: true };
+  const image = await captureViewport(sender.tab.id, pending, message.selection);
+  const response = await nativeRequest({
+    type: state.encryptTimestamps ? "image-private-timestamps" : "image", image
+  });
+  if (response?.ok === false) throw new NativeRequestError(responseError(response));
+  if (!validCaptureResponse("image", response)) throw new NativeRequestError("invalidResponse");
+  let confirmed;
+  try {
+    confirmed = await recordConfirmation(response, "images");
+  } catch (error) {
+    console.error("Image count update failed:", error);
+    throw new NativeRequestError("imageCountUnavailable");
+  }
+  if (!confirmed) throw new NativeRequestError("imageCountUnavailable");
+  await logCapture("imageSaved");
+  if (state.captureEnabled && !state.logs.some((entry) => DIAGNOSTICS[entry.code].level === "error")) {
+    chrome.action.setBadgeText({ text: "OK" });
+  }
+  chrome.action.setTitle({ title: "Encrypted image clip saved - open Management for diagnostics" });
+  return { ok: true };
+}
+
+function imageCropHeartbeat(message, sender) {
+  const pending = imageSelections.get(sender.tab?.id);
+  if (!pending || pending.expires <= Date.now() || pending.token !== message.token ||
+      sender.frameId !== 0 || sender.documentId !== pending.documentId || sender.url !== pending.url) {
+    throw new NativeRequestError("imageCaptureFailed");
+  }
+  return { ok: true };
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
     id: "save-encrypted-clip", title: "Save encrypted clip", contexts: ["selection"],
@@ -534,9 +722,15 @@ async function saveBookmark(message) {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
   const popup = sender.url === chrome.runtime.getURL("popup.html");
-  if (!popup && sender.url !== chrome.runtime.getURL("management.html")) return;
+  const imageSelector = ["image-crop-register", "image-crop-complete", "image-crop-heartbeat"].includes(message?.type);
+  if (!popup && sender.url !== chrome.runtime.getURL("management.html") && !imageSelector) return;
   (async () => {
     await ready;
+    if (imageSelector) {
+      respond(message.type === "image-crop-register" ? registerImageCrop(sender) :
+        message.type === "image-crop-heartbeat" ? imageCropHeartbeat(message, sender) : await completeImageCrop(message, sender));
+      return;
+    }
     if (popup) {
       if (message?.type === "get-popup-state") {
         const bookmarksCheck = await checkArchive("bookmarks");
@@ -548,6 +742,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         respond(await saveBookmark(message));
       } else if (message?.type === "save-session") {
         respond(await saveSnapshot(message.windowId));
+      } else if (message?.type === "start-image-crop") {
+        respond(await startImageCrop(message));
       } else {
         throw new Error("Invalid popup request");
       }
@@ -556,6 +752,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     let archiveCheck = null;
     let bookmarksCheck = null;
     let clipsCheck = null;
+    let imagesCheck = null;
     let healthCheck = null;
     if (message?.type === "set-enabled" && typeof message.enabled === "boolean") {
       await changeState((current) => ({
@@ -589,6 +786,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       archiveCheck = await checkArchive("history");
       bookmarksCheck = await checkArchive("bookmarks");
       clipsCheck = await checkArchive("clips");
+      imagesCheck = await checkArchive("images");
     } else if (message?.type === "health-check") {
       healthCheck = await runHealthCheck();
     } else {
@@ -602,20 +800,23 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       storedPageCount: state.storedPageCount,
       storedBookmarkCount: state.storedBookmarkCount,
       storedClipCount: state.storedClipCount,
+      storedImageCount: state.storedImageCount,
       archivePath: state.archivePath,
       archiveCheck,
       bookmarksPath: state.bookmarksPath,
       bookmarksCheck,
       clipsPath: state.clipsPath,
       clipsCheck,
+      imagesPath: state.imagesPath,
+      imagesCheck,
       exclusionDomains: state.exclusionDomains,
       healthCheck,
       logs: state.logs.map((entry) => ({ ...entry, ...DIAGNOSTICS[entry.code] }))
     });
   })().catch((error) => {
-    if (popup && error instanceof NativeRequestError) {
+    if ((popup || imageSelector) && error instanceof NativeRequestError) {
       report(error.code).catch(storageFailure);
-      respond({ ok: false, error: error.message, uncertain: ["nativeTimeout", "invalidResponse", "bookmarkCountUnavailable", "captureLogUnavailable"].includes(error.code) });
+      respond({ ok: false, error: error.message, uncertain: ["nativeTimeout", "invalidResponse", "bookmarkCountUnavailable", "imageCountUnavailable", "captureLogUnavailable"].includes(error.code) });
     } else if (error instanceof ExclusionError) {
       console.error("Invalid domain exclusions:", error.message);
       respond({ ok: false, error: error.message });

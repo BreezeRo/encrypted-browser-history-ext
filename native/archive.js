@@ -3,10 +3,11 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const { seal, parsePublic, MAX_RECORD } = require("./crypto");
+const { seal, parsePublic, MAX_RECORD, MAX_IMAGE_RECORD } = require("./crypto");
 const { ArchiverError, classifyError } = require("./errors");
 const ROTATION_BYTES = 50 * 1024 * 1024;
-const ARCHIVE_NAMES = { history: "archive", bookmarks: "bookmarks", sessions: "sessions", clips: "clips" };
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024 - 4096;
+const ARCHIVE_NAMES = { history: "archive", bookmarks: "bookmarks", sessions: "sessions", clips: "clips", images: "image-clips" };
 
 function paths(directory) {
   return {
@@ -19,7 +20,9 @@ function paths(directory) {
     sessions: path.join(directory, "sessions.jsonl"),
     sessionsLock: path.join(directory, "sessions.lock"),
     clips: path.join(directory, "clips.jsonl"),
-    clipsLock: path.join(directory, "clips.lock")
+    clipsLock: path.join(directory, "clips.lock"),
+    images: path.join(directory, "image-clips.jsonl"),
+    imagesLock: path.join(directory, "image-clips.lock")
   };
 }
 
@@ -181,12 +184,44 @@ async function appendCapture(directory, message, kind) {
   return appendRecord(directory, payload, message.type.endsWith("-private-timestamps"), `${kind}s`);
 }
 
+function validateImage(message) {
+  const image = message?.image;
+  if (!["image", "image-private-timestamps"].includes(message?.type) ||
+      !image || typeof image.timestamp !== "string" || !Number.isFinite(Date.parse(image.timestamp)) ||
+      !validUrl(image.url) || typeof image.title !== "string" || Buffer.byteLength(image.title, "utf8") > 4096 ||
+      !Number.isSafeInteger(image.width) || image.width < 1 ||
+      !Number.isSafeInteger(image.height) || image.height < 1 || image.width * image.height > 16000000 ||
+      typeof image.imageB64 !== "string" || image.imageB64.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) {
+    throw new ArchiverError("imageInvalid");
+  }
+  const bytes = Buffer.from(image.imageB64, "base64");
+  if (bytes.length > MAX_IMAGE_BYTES || bytes.length < 45 || bytes.toString("base64") !== image.imageB64 ||
+      !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+      bytes.readUInt32BE(8) !== 13 || bytes.toString("ascii", 12, 16) !== "IHDR" ||
+      bytes.readUInt32BE(16) !== image.width || bytes.readUInt32BE(20) !== image.height ||
+      bytes.readUInt32BE(bytes.length - 12) !== 0 || bytes.toString("ascii", bytes.length - 8, bytes.length - 4) !== "IEND") {
+    throw new ArchiverError("imageInvalid");
+  }
+  const payload = { kind: "image", timestamp: image.timestamp, url: image.url, title: image.title,
+    width: image.width, height: image.height, mimeType: "image/png", imageB64: image.imageB64 };
+  if (Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_IMAGE_RECORD / 2 - 128) {
+    throw new ArchiverError("imageInvalid");
+  }
+  return payload;
+}
+
+async function appendImage(directory, message) {
+  const image = validateImage(message);
+  return appendRecord(directory, image, message.type === "image-private-timestamps", "images");
+}
+
 async function appendRecord(directory, payload, encryptTimestamps, kind) {
   const name = ARCHIVE_NAMES[kind];
   const lockPath = path.join(directory, `${name}.lock`);
   const publicKeys = readPublicKeys(directory);
-  const line = Buffer.from(JSON.stringify(seal(payload, publicKeys, encryptTimestamps)) + "\n", "utf8");
-  if (line.length > MAX_RECORD) throw new Error("Archive record is too large");
+  const maxRecord = kind === "images" ? MAX_IMAGE_RECORD : MAX_RECORD;
+  const line = Buffer.from(JSON.stringify(seal(payload, publicKeys, encryptTimestamps, maxRecord)) + "\n", "utf8");
+  if (line.length > maxRecord) throw new Error("Archive record is too large");
 
   let lock;
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -234,4 +269,4 @@ async function appendRecord(directory, payload, encryptTimestamps, kind) {
   }
 }
 
-module.exports = { appendVisit, appendBookmark, appendCapture, archiveStatus, listArchives, checkArchiveTail, readPublicKeys, paths, validateVisit, validateCapture, ROTATION_BYTES };
+module.exports = { appendVisit, appendBookmark, appendCapture, appendImage, archiveStatus, listArchives, checkArchiveTail, readPublicKeys, paths, validateVisit, validateCapture, validateImage, ROTATION_BYTES, MAX_IMAGE_BYTES };

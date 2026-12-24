@@ -44,7 +44,7 @@ function checkArchive(directory) {
   }
   if (!dirStat.isDirectory()) throw new ArchiverError("archivePathInvalid");
   fs.accessSync(directory, fs.constants.W_OK);
-  for (const kind of ["history", "bookmarks", "sessions", "clips"]) {
+  for (const kind of ["history", "bookmarks", "sessions", "clips", "images"]) {
     for (const file of listArchives(directory, kind)) {
       const fd = fs.openSync(file.archivePath, "r+");
       try {
@@ -58,7 +58,7 @@ function checkArchive(directory) {
 
 function checkLock(directory) {
   const files = paths(directory);
-  for (const lockPath of [files.lock, files.bookmarksLock, files.sessionsLock, files.clipsLock]) {
+  for (const lockPath of [files.lock, files.bookmarksLock, files.sessionsLock, files.clipsLock, files.imagesLock]) {
     try {
       fs.statSync(lockPath);
     } catch (error) {
